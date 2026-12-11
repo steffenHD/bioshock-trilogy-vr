@@ -43,6 +43,8 @@ add_library(bioshockvr SHARED
     core/vr/openxr_input.h
     core/vr/openxr_runtime.cpp
     core/vr/openxr_runtime.h
+    core/vr/present_guard.cpp
+    core/vr/present_guard.h
     core/util/log.cpp
     core/util/log.h
     core/util/module_id.cpp
