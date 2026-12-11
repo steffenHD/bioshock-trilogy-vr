@@ -72,9 +72,8 @@ To uninstall, delete the mod's DLLs (restore itsloopyo's backup if you made one)
 report received so far: the 32-bit OpenXR registry key (and how to fix it per runtime),
 broken 32-bit API layers (ReShade and friends - and OBS, which several users had to
 close or remove), the bundled SteamVR shim (how the automatic fallback works, its log,
-the `xr.ini` override, controller coverage), the `XR_RUNTIME_JSON` override, and
-per-game resolution/windowed-mode guidance. The release zip ships the same text as
-`TROUBLESHOOTING.txt`.
+the `xr.ini` override), the `XR_RUNTIME_JSON` override, and per-game resolution/windowed-mode
+guidance. The release zip ships the same text as `TROUBLESHOOTING.txt`.
 
 Two symptoms are easy to confuse, so start by telling them apart: if the log shows **no
 OpenXR runtime**, that is the runtime/registry side above. If VR starts fine but the game
@@ -103,13 +102,20 @@ there are any, land in `%LOCALAPPDATA%\BioshockVR\crash\`.
    body-follows-head, stereo - comes up with no F10 trip). To opt out: untick
    "Auto-start VR at launch" in the F10 preset block and save, or set `autoVr=0`
    in `vrpreset.ini` with the game closed.
-2. The **F10** overlay is still there for tuning, and **VR PRESET 1** (BS1) / **APPLY
+2. **VR comes up two minutes after launch** - the engine's first seconds (shader warmup,
+   the startup movie, the first level load) stay flat, and the headset takes over on an
+   already-running game. It happens once per game session: a headset standby/wake or
+   switching "VR enabled" off/on in F10 brings VR back immediately. The log prints
+   `vrstart:` when it holds VR back and when the gate opens. To change the wait, put
+   `vrstart <seconds>` (or `vrstart off`) in `%LOCALAPPDATA%\BioshockVR\command.txt`, or
+   set the `BVR_VR_START_DELAY` environment variable before launching.
+3. The **F10** overlay is still there for tuning, and **VR PRESET 1** (BS1) / **APPLY
    PRESET** (BS2) re-arms everything on demand. No restart is ever needed - the mod
    answers the game's one-shot startup gamepad check itself, so the motion controllers
    engage immediately, first launch included.
-3. **Click both thumbsticks together to reset the view** (same as the F10 recenter
+4. **Click both thumbsticks together to reset the view** (same as the F10 recenter
    button) - do it standing in your neutral pose, facing forward.
-4. Quest 3 Touch controls:
+5. Quest 3 Touch controls:
 
 | Input | Action |
 |---|---|
@@ -219,6 +225,7 @@ cd bioshock-vr
 .\tools\build.ps1 -Release   # Release build
 .\tools\install.ps1          # copies the mod DLLs into the game's Build\Final folder
 .\tools\uninstall.ps1        # removes them (restores anything it backed up)
+.\tools\package.ps1          # stages a release zip in dist\
 ```
 
 Building needs Visual Studio 2022 Build Tools with the **x86** MSVC toolset (the game is
