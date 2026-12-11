@@ -102,13 +102,15 @@ there are any, land in `%LOCALAPPDATA%\BioshockVR\crash\`.
    body-follows-head, stereo - comes up with no F10 trip). To opt out: untick
    "Auto-start VR at launch" in the F10 preset block and save, or set `autoVr=0`
    in `vrpreset.ini` with the game closed.
-2. **VR comes up two minutes after launch** - the engine's first seconds (shader warmup,
+2. **VR comes up 30 seconds after launch** - the engine's first seconds (shader warmup,
    the startup movie, the first level load) stay flat, and the headset takes over on an
    already-running game. It happens once per game session: a headset standby/wake or
    switching "VR enabled" off/on in F10 brings VR back immediately. The log prints
-   `vrstart:` when it holds VR back and when the gate opens. To change the wait, put
-   `vrstart <seconds>` (or `vrstart off`) in `%LOCALAPPDATA%\BioshockVR\command.txt`, or
-   set the `BVR_VR_START_DELAY` environment variable before launching.
+   `vrstart:` when it holds VR back and when the gate opens, and repeats every 30 s while
+   it waits - if those lines stop, the game has stopped presenting (a fully hidden window
+   does that). To change the wait, put `vrstart <seconds>` (or `vrstart off`) in
+   `%LOCALAPPDATA%\BioshockVR\command.txt`, or set the `BVR_VR_START_DELAY` environment
+   variable before launching.
 3. The **F10** overlay is still there for tuning, and **VR PRESET 1** (BS1) / **APPLY
    PRESET** (BS2) re-arms everything on demand. No restart is ever needed - the mod
    answers the game's one-shot startup gamepad check itself, so the motion controllers
