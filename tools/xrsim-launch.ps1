@@ -13,11 +13,19 @@
 # every later result is measured against the wrong runtime while the transcript
 # claims otherwise. This throws instead.
 #
-# BVR_VR_START_DELAY=0: the mod holds the XR session back for two minutes by
-# default (core/vr/vr_start_gate.h - a shipped feature for real play). A harness
-# must not sit through it, so this launcher disables the delay explicitly. That
-# keeps the shipped default testable AS a default: nothing here changes the mod,
-# it just says what it wants.
+# BVR_VR_START_DELAY=0: the mod holds the XR session back for 30 s by default
+# (core/vr/vr_start_gate.h - a shipped feature for real play). A harness must not
+# sit through it, so this launcher disables the delay explicitly. That keeps the
+# shipped default testable AS a default: nothing here changes the mod, it just
+# says what it wants.
+#
+# FOREGROUNDING IS LOAD-BEARING, not politeness (2026-12-11 field log). A game
+# window that is not visible stops calling Present - DXGI reports the surface
+# occluded and the engine skips the call - and with Present everything hangs off
+# it: the mod's frame loop, xrPollEvent, and the delayed-VR-start gate, which is
+# why the first simulator run sat in session state IDLE forever with a live,
+# healthy game behind a focused console window. So the launch does what boot.ps1
+# already did: raise the game window before waiting for anything.
 #
 # Usage:
 #   $g = .\tools\xrsim-launch.ps1 -Game bs1
@@ -78,7 +86,8 @@ $instDll  = Join-Path $GamePath "bioshockvr.dll"
 if (-not $AllowStale -and (Test-Path $builtDll) -and (Test-Path $instDll)) {
     if ((Get-Item $instDll).LastWriteTimeUtc -lt (Get-Item $builtDll).LastWriteTimeUtc) {
         throw "the INSTALLED bioshockvr.dll is older than your build - run " +
-              ".\tools\install.ps1 -Game $Game first (or pass -AllowStale)."
+              ".\tools\install.ps1 -Release -Game $Game -GamePath '$GamePath' " +
+              "(or pass -AllowStale)."
     }
 }
 
@@ -87,6 +96,17 @@ if (-not $NoInstall) {
 }
 $manifest = Join-Path $Dir "bvr_xrsim32.json"
 if (-not (Test-Path $manifest)) { throw "no manifest at $manifest - run xrsim-install.ps1." }
+
+Add-Type -ErrorAction SilentlyContinue @'
+using System; using System.Runtime.InteropServices;
+public static class BvrXrSimWin {
+  [DllImport("user32.dll")] public static extern IntPtr FindWindow(string cls, string title);
+  [DllImport("user32.dll")] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+}
+'@
 
 # --- launch ------------------------------------------------------------------
 $logBefore = if (Test-Path $modLog) { (Get-Item $modLog).LastWriteTimeUtc } else { [datetime]::MinValue }
@@ -97,7 +117,7 @@ $savedDelay   = $env:BVR_VR_START_DELAY
 try {
     $env:XR_RUNTIME_JSON = $manifest
     $env:BVR_XRSIM_DIR   = $Dir
-    # Sim runs want VR up front - never the shipped two-minute start delay.
+    # Sim runs want VR up front - never the shipped start delay.
     $env:BVR_VR_START_DELAY = "0"
     Write-Host "launching $exeName directly with XR_RUNTIME_JSON -> the simulator (VR start delay 0)"
     # -ArgumentList rejects an empty collection, so only pass it when there is
@@ -114,7 +134,24 @@ try {
     $env:BVR_VR_START_DELAY = $savedDelay
 }
 
-Start-Sleep -Seconds 5
+# --- raise the game window (see the header note: this is load-bearing) -------
+# Start-Process hands focus straight back to this console, and an obscured game
+# window stops calling Present - which stops the mod's whole frame path with it.
+$raised = $false
+for ($i = 0; $i -lt 30; $i++) {
+    Start-Sleep -Milliseconds 250
+    $gp = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
+    if (-not $gp) { break }
+    if ($gp.MainWindowHandle -ne [IntPtr]::Zero) {
+        [BvrXrSimWin]::ShowWindow($gp.MainWindowHandle, 9) | Out-Null  # SW_RESTORE
+        [BvrXrSimWin]::SetForegroundWindow($gp.MainWindowHandle) | Out-Null
+        $raised = $true
+        break
+    }
+}
+if ($raised) { Write-Host "game window raised (an unfocused window stops presenting, and Present is where VR lives)" }
+
+Start-Sleep -Seconds 2
 if ($p.HasExited) {
     throw "the game exited within 5 s of a direct launch (exit $($p.ExitCode)). " +
           "Is the Steam client running? Start Steam, but do NOT launch the game from it."
@@ -132,15 +169,6 @@ if ($NoWaitSession) {
 # such dialog, so the probe is skipped there (its real launch hazard is the
 # UNATTENDED attract-mode hang, which no dialog probe can fix - keep a driver at
 # the menu).
-Add-Type -ErrorAction SilentlyContinue @'
-using System; using System.Runtime.InteropServices;
-public static class BvrXrSimWin {
-  [DllImport("user32.dll")] public static extern IntPtr FindWindow(string cls, string title);
-  [DllImport("user32.dll")] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
-  [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
-}
-'@
-
 $runtimeName = $null
 $sessionUp   = $false
 for ($i = 0; $i -lt $WaitSeconds; $i++) {
@@ -152,6 +180,12 @@ for ($i = 0; $i -lt $WaitSeconds; $i++) {
             [BvrXrSimWin]::SendMessage($no, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
             Write-Host "dismissed the revert-Options dialog with No"
         }
+    }
+    # Keep the window on top for the whole wait: losing it is how this loop's
+    # own premise ("the mod will present") quietly becomes false.
+    $gp = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
+    if ($gp -and $gp.MainWindowHandle -ne [IntPtr]::Zero) {
+        [BvrXrSimWin]::SetForegroundWindow($gp.MainWindowHandle) | Out-Null
     }
     if (Test-Path $modLog) {
         $lines = Get-Content $modLog -ErrorAction SilentlyContinue
@@ -178,7 +212,8 @@ if (-not $sessionUp) {
         "stops presents entirely)."
     } else {
         "The game may be sitting on the revert-Options dialog - dismiss it, or run " +
-        "boot.ps1 -Attach."
+        "boot.ps1 -Attach. If the log's last line is 'xr: session state IDLE', the game " +
+        "stopped presenting (window behind another window) - click into the game window."
     }
     throw "runtime '$runtimeName' loaded but no session came up within $WaitSeconds s. $hint"
 }
