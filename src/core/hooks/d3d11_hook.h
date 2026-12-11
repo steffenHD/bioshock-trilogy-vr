@@ -11,19 +11,24 @@ namespace bvr::d3d11_hook {
 // BOTH present entry points are hooked, on purpose. `Present` (slot 8) and
 // `IDXGISwapChain1::Present1` (slot 22) are separate functions on the same
 // object, and a title or an overlay that wraps the game's swapchain can present
-// exclusively through Present1 - which a Present-only hook never sees. That was
-// the fourth field log's shape: one frame, then a permanently flat counter,
-// while the game kept running fine on the desktop.
+// exclusively through Present1 - which a Present-only hook never sees.
 //
 // If the game is running its D3D9 renderer instead, neither detour fires — the
 // log will show "installed" but no "first Present" line.
 bool install();
 
-// Lifetime frame counts, per entry point. READ THIS BEFORE TRUSTING A ZERO:
-// a count can be zero simply because the game presents through the OTHER lane,
-// or because a third-party overlay chained itself in. The lane keeper exists for
-// the second case (it detects, repairs and names the offender); the install line
-// reports both entry points, so the two cases are distinguishable by inspection.
+// Lifetime frame counts, per entry point. READ THIS BEFORE TRUSTING A ZERO.
+//
+// A flat count has been the hardest thing to interpret on this title, so the
+// module no longer asks anyone to interpret it from one number: `probe_present_lane`
+// logs DXGI's OWN present tally (`IDXGISwapChain::GetLastPresentCount`, which
+// counts below every hook) next to these counters and the frame inspector's draw
+// census, every two seconds while anything moves. That line distinguishes:
+//   * presents happening but not through this mod,
+//   * the process not presenting at all,
+//   * the engine no longer drawing.
+// Four earlier hypotheses about a flat counter were refuted by logs; this is what
+// replaced guessing.
 uint64_t present_count();   // frames recorded through IDXGISwapChain::Present
 uint64_t present1_count();  // frames recorded through IDXGISwapChain1::Present1
 
