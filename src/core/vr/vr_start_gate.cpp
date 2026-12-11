@@ -12,27 +12,30 @@
 namespace bvr::vr {
 namespace {
 
-// 30 s by default. Overridable per launch with BVR_VR_START_DELAY (the flat
-// harnesses use 0 so a simulator run does not sit through the wait).
+// DEFAULT 0 - THE GATE IS OFF AND STAYS OUT OF THE WAY (2026-12-11, second
+// correction). It shipped at 30 s, then 120 s, on the theory that the engine's
+// first seconds are fragile enough to be worth keeping flat. Nothing measured
+// ever supported that, and the cost was real: with the gate closed no session
+// exists, so the one line that would have diagnosed every report ("a session
+// exists but the game is not presenting") could never be produced. A comfort
+// feature that suppresses the instrument that judges it is a bad trade.
 //
-// WHY THE REMINDER BELOW EXISTS (found in the first field logs, 2026-12-11).
-// Session 1 of the field test showed the "held back" line and then NOTHING -
-// no open line, no bring-up line. Two very different causes produce exactly
-// that silence: (a) the delay really is still running, (b) the Present detour
-// is not being called at all, which happens when the game's window is OCCLUDED
-// (DXGI returns DXGI_STATUS_OCCLUDED and the game stops presenting, and with it
-// every VR entry point). One line, once, cannot tell them apart - the same
-// "silence reads as calm" trap the pace trace exists to remove. So while the
-// gate holds, it re-announces every 30 s WITH the elapsed time and the present
-// count it has seen: if elapsed climbs, the gate is being polled and only the
-// clock is the issue; if the reminders stop, the game stopped presenting and
-// nothing in this file is at fault.
-constexpr int kDefaultDelaySec = 30;
+// The mechanism stays, deliberately - `vrstart <seconds>` or
+// BVR_VR_START_DELAY=<n> arms it per launch, which is a real thing someone may
+// want on weak hardware. It just no longer decides anything by default.
+//
+// The REMINDER below outlives the default. It is the only place the module can
+// say, on its own, that the game stopped PRESENTING - and it can only say it
+// while it is being polled, because the gate is called from the Present detour
+// and from nowhere else. Reminders that keep arriving with the clock climbing
+// prove the detour is alive; reminders that stop prove it is not. That
+// distinction is what took three field logs to establish.
+constexpr int kDefaultDelaySec = 0;
 constexpr int kMaxDelaySec = 3600;
 constexpr uint64_t kReminderMs = 30000;
 
 std::atomic<int> g_delaySec{kDefaultDelaySec};
-std::atomic<bool> g_armed{true};    // false once the gate has opened for good
+std::atomic<bool> g_armed{false};   // OFF unless a delay is asked for
 std::atomic<bool> g_timed{false};   // the first Present stamped g_firstMs
 std::atomic<uint64_t> g_firstMs{0}; // armed baseline (first Present, or a rebase)
 std::atomic<bool> g_loggedWait{false};
@@ -40,7 +43,8 @@ std::atomic<uint64_t> g_lastSayMs{0}; // last "holding" line (reminder cadence)
 std::atomic<uint32_t> g_polls{0};     // times this gate was consulted
 
 // Read BVR_VR_START_DELAY once. Diagnostic-only, like BVR_SKIP: it exists so a
-// test run is not a wait, and it changes nothing when unset.
+// test run can arm or skip the wait without touching the game, and it changes
+// nothing when unset.
 void read_env_once() {
     static std::atomic<bool> done{false};
     if (done.exchange(true)) return;
@@ -57,8 +61,9 @@ void read_env_once() {
     if (sec < 0) sec = 0;
     if (sec > kMaxDelaySec) sec = kMaxDelaySec;
     g_delaySec.store(sec, std::memory_order_relaxed);
-    if (sec == 0) g_armed.store(false, std::memory_order_relaxed);
-    BVR_LOG("vrstart: delay %d s from BVR_VR_START_DELAY", sec);
+    g_armed.store(sec > 0, std::memory_order_relaxed);
+    BVR_LOG("vrstart: delay %d s from BVR_VR_START_DELAY (%s)", sec,
+            sec > 0 ? "VR held back" : "VR starts immediately");
 }
 
 } // namespace
@@ -86,9 +91,8 @@ bool start_gate_should_run() {
     }
 
     if (!g_loggedWait.exchange(true, std::memory_order_relaxed)) {
-        BVR_LOG("vrstart: VR held back for %d s (game runs flat meanwhile; "
-                "`vrstart <seconds>` or BVR_VR_START_DELAY=0 overrides)",
-                delaySec);
+        BVR_LOG("vrstart: VR held back for %d s (armed via seam/env; the game runs "
+                "flat meanwhile)", delaySec);
         g_lastSayMs.store(now, std::memory_order_relaxed);
     } else if (now - g_lastSayMs.load(std::memory_order_relaxed) >= kReminderMs) {
         // The reminder is also the occlusion probe: a Present path that is not
@@ -110,15 +114,16 @@ void set_vr_start_delay(int seconds) {
         g_armed.store(false, std::memory_order_relaxed);
         BVR_LOG("vrstart: delay OFF (was %d s) - the gate is open, VR starts on the "
                 "next Present", was);
-    } else if (g_armed.load(std::memory_order_relaxed)) {
-        // Rebase: the new delay counts from NOW, not from a first Present that may
-        // be minutes old, or `vrstart 600` on a running game would open instantly.
+    } else {
+        // Arming (or rebasing) counts from NOW. A first Present from minutes ago
+        // would otherwise open the gate instantly on the very next call.
+        g_armed.store(true, std::memory_order_relaxed);
+        g_loggedWait.store(false, std::memory_order_relaxed);
+        g_lastSayMs.store(GetTickCount64(), std::memory_order_relaxed);
         g_firstMs.store(GetTickCount64(), std::memory_order_relaxed);
         g_timed.store(true, std::memory_order_relaxed);
-        BVR_LOG("vrstart: delay %d s (was %d s), counted from now", seconds, was);
-    } else {
-        BVR_LOG("vrstart: delay %d s stored, but the gate already opened this session - "
-                "`vrstart arm` re-arms it", seconds);
+        BVR_LOG("vrstart: delay %d s (was %d s), counted from now - the next bring-up "
+                "waits; a live session is unaffected", seconds, was);
     }
 }
 
@@ -144,14 +149,11 @@ void handle_start_command(const char* args) {
         return;
     }
     if (args && *args && strncmp(args, "arm", 3) == 0) {
-        g_armed.store(true, std::memory_order_relaxed);
-        g_loggedWait.store(false, std::memory_order_relaxed);
-        g_lastSayMs.store(GetTickCount64(), std::memory_order_relaxed);
-        g_firstMs.store(GetTickCount64(), std::memory_order_relaxed);
-        g_timed.store(true, std::memory_order_relaxed);
-        BVR_LOG("vrstart: gate re-armed (%d s from now) - the NEXT bring-up waits; a "
-                "live session is unaffected",
-                g_delaySec.load(std::memory_order_relaxed));
+        // `arm` re-arms the CURRENT delay, and 30 s if the delay is 0 - asking to
+        // arm a disabled gate must not be a no-op.
+        const int sec = vr_start_delay_seconds() > 0 ? vr_start_delay_seconds() : 30;
+        set_vr_start_delay(sec);
+        BVR_LOG("vrstart: gate re-armed at %d s from now", sec);
         return;
     }
     int sec = 0;
@@ -161,7 +163,7 @@ void handle_start_command(const char* args) {
     }
     // Bare command: status.
     BVR_LOG("vrstart: delay %d s | gate %s | remaining %u s | armed=%d timed=%d "
-            "polls=%u (usage: vrstart <seconds>|off|arm)",
+            "polls=%u (usage: vrstart <seconds>|off|arm|status)",
             g_delaySec.load(std::memory_order_relaxed),
             vr_start_pending() ? "WAITING" : "open",
             vr_start_remaining_seconds(),
