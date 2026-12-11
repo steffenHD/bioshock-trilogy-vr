@@ -1,141 +1,142 @@
 # Present drought - "VR starts, the headset is black"
 
-This is the diagnosis page for one specific failure, written from a real field log
-(BioShock 1 Remastered, v0.8.3, Quest 3 over Virtual Desktop/VDXR). It is **not** the
-"no OpenXR runtime" case and **not** the "flat floating screen" case - in both of
-those the log says so plainly. In this one the log says nothing at all, which is why
-it took a full read of two log files to name it.
+Diagnosis page for one specific failure, written from **two** real field logs on the same
+machine (BioShock 1 Remastered, v0.8.3, Quest 3 over Virtual Desktop/VDXR). It is **not**
+the "no OpenXR runtime" case and **not** the "flat floating screen" case - in both of
+those the log says so plainly. Here the mod's log says nothing, which is why it took two
+runs to name it.
 
-## What the log looks like
+## The two runs
 
-The run reaches VR normally:
+| | log 1 | log 2 (this branch, first build) |
+|---|---|---|
+| resolution | 3840x2160 | 2112x2304 (the recommended near-square value) |
+| lane | **exclusive fullscreen** (`windowed=0`) | **windowed** (`windowed=1`) |
+| present chain | dies after the first frame | dies after the first frame |
+
+Same symptom, same numbers, different lane. **Exclusive fullscreen is NOT the
+discriminator** - that hypothesis is dead, and the first draft of this document was wrong
+to lead with it.
+
+## The decisive evidence is in `pacetrace.log`
 
 ```
-xr: instance created on runtime 'VirtualDesktopXR' 1.1.0
-xr: session running - game is now paced by the headset
-xr: first frame submitted to the headset (3840x2160 quad)
-[b1r] VR PRESET 1: arming the full VR configuration
-[reentry] VRSTEREO READY (1t=1 stereo=1; sticky across loads; 'vrstereo off' reverses)
+[23:17:30.364] TRACE ... | presents/s 1 |     <- the one frame that ever went out
+[23:17:31.364] TRACE ... | presents/s 0 |
+[23:17:32.365] TRACE ... | presents/s 0 |
+[23:17:33.193] [b1r] VR PRESET 1: arming the full VR configuration   <- bioshockvr.log
+[23:17:33.300] TRACE ... | presents/s 0 |
+...                       | presents/s 0 |     <- and never again
 ```
 
-...and then the game **stops presenting, permanently, while the engine keeps
-rendering faster than ever**:
+**The present lane was already dead two seconds before `VR PRESET 1` armed anything.**
+The mod is not the cause of the stop; the mod is a passenger that keeps driving at
+~900 builds/s into a road that no longer exists.
+
+The `2112x2304` line matters too: that is the resolution the docs *recommend*. So neither
+of the two "configuration" explanations in `TROUBLESHOOTING.md` (windowed, near-square)
+is the answer here.
+
+## What the mod does on top of the dead lane
 
 ```
-[reentry] mode=1T drain=850/s flush=0/s forced=850/s build=850/s submit=850/s
-          (nested=2246) 2nd=0/s presents=0/s calcview in=835 out=844/s
-          call1=775us ... guardskips=0
+[reentry] mode=1T drain=900/s flush=0/s forced=900/s build=900/s submit=900/s
+          (nested=29000) 2nd=0/s presents=0/s calcview in=905 out=914/s guardskips=0
 ```
-
-Read that line carefully - it is the whole diagnosis:
 
 | field | value | meaning |
 |---|---|---|
-| `build` / `forced` / `drain` | 830-890/s | the game thread is alive and building frames furiously |
-| `presents` | **0/s** | not one `IDXGISwapChain::Present` in that second |
-| `2nd` | 0/s | the second (right-eye) build never runs |
-| `nested` | climbing (2246, 3080, 3962 ...) | submits are nested inside builds, so frames ARE being submitted into the ring |
-| `submit` | 850/s | ...and each one is being consumed inline by the forced 1t drain |
+| `build` / `forced` / `drain` | ~900/s | one game thread, building and force-flushing inline |
+| `presents` | **0/s** | no `IDXGISwapChain::Present` at all |
+| `2nd` | 0/s | right-eye build refused - correctly: the no-present stall guard (`presentDelta == 0`) |
+| `submit` == `build` | 900/s | every frame is submitted into the ring and consumed by the inline drain; it just never reaches Present |
+| `guardskips` | 0 | nothing was skipped by the empty-slot guard |
 
-At the same time the XR side keeps its own house in order:
+The headset gets exactly one frame, submitted at 23:17:29.494 - the pre-load, black
+screen - and holds it. **That is the entire symptom.**
 
-```
-pacetrace.log: TRACE READY/never detached=0 fg=1 | presents/s 0 submitted/s 0
-```
+## Why nothing in the tree noticed
 
-and the swapchain never resizes again after the one that happens during boot
-(`ResizeBuffers: 3840x2160 format 28 -> hr=0x00000000`). The headset therefore holds
-the **single frame submitted at 22:23:09** - which was the pre-load, black screen -
-forever. That is the entire user-visible symptom: **VR is running, the picture is
-black.**
+1. **The BS1 reentry watchdog** (`WatchdogMain`, `src/game/bioshock1r/scenedraw.cpp`)
+   fires only when builds AND presents are frozen. Builds were the fastest thing in the
+   process, so it never fired.
+2. **The XR stall watchdog** reports a *stuck present thread*. Here no present thread was
+   running at all.
+3. **The 1 Hz trace** printed `presents/s 0` accurately - into a file read only after
+   the fact.
 
-Note what is *not* in the log: no crash, no exception, no `POISONED`, no
-`guardskips`, no watchdog line from the reentry module. The BS1 reentry watchdog
-requires builds **and** presents to be frozen, and here builds were the fastest
-thing in the process - so the one instrument that exists to catch a stall could
-not see this one.
-
-## Why the mod did not notice
-
-Three instruments, three blind spots:
-
-1. **The reentry watchdog** (`src/game/bioshock1r/scenedraw.cpp`, `WatchdogMain`) fires
-   on `builds != lastBuilds || presents != lastPresents` staying unchanged with the
-   game thread inside a hooked call. Builds never stopped, so it never fired.
-2. **The XR stall watchdog** reports when the *present thread* is stuck. There was no
-   present thread doing anything - it had stopped being called at all.
-3. **The 1 Hz pace trace** correctly printed `presents/s 0` - to a file nobody reads
-   until after the fact.
+The missing instrument was the cheap one: *does the present counter ever leave zero?*
 
 ## What this branch changes
 
-All fail-soft, all additive, nothing that gates a working path
-(`src/core/vr/present_guard.*`, `src/core/hooks/d3d11_hook.cpp`):
+All fail-soft, all additive; nothing gates a working path.
 
-1. **The first-Present line tells the truth about the lane.** A `windowed=0` swapchain
-   now prints an explicit `!!! EXCLUSIVE FULLSCREEN lane (windowed=0)` warning. In the
-   field log that run was 3840x2160 **exclusive fullscreen** - the lane the docs have
-   called untested all along (`docs/TROUBLESHOOTING.md`, "Resolution and windowed
-   mode").
-2. **A present-drought guard** (`[guard]` lines) arms from the first Present. It
-   reacts to exactly one measurable fact: *a live XR session, foreground, zero
-   presents*. Stages, modelled on BS2's sidestep lane:
-   - **15 s** - name the state, with the numbers, the armed lane and the remedy.
-   - **25 s** - drop the head-driven camera (mono quad) so the engine's own present
-     lane can recover.
-   - **40 s** - release VR entirely; the game falls back to flat and keeps running.
-   - When presents resume it logs **which stage** was responsible - that is the answer
-     to "what is actually broken on this machine".
-3. Nothing about the working path changes: no session, no drought, no `[guard]` lines
-   beyond the single "watchdog started" line.
+1. **A lane check** at first Present + 8 s (`[guard] PRESENT LANE DID NOT START`): if the
+   game has presented at most once, one line states it, with foreground/windowed/session
+   state and the flat A/B that attributes it (below). If the lane is healthy it says so
+   once and gets out of the way.
+2. **A present-drought guard** for the case where the lane starts and then starves:
+   - **15 s** - declare it, with the numbers and the session state.
+   - **25 s** - unwind the VR arm (`vrstereo off` = 1t + doubling + camera mode). Log 2
+     measured that dropping the **camera mode alone** recovers nothing: at 23:17:54 the
+     guard dropped it and presents stayed at zero for the next 30 s. `vrstereo off` in
+     BS1 is two atomic stores plus logging, so it is safe off the game thread; the hook
+     install/remove lane is never touched.
+   - **40 s** - release VR; the game is left flat rather than in a black headset.
+   - On recovery, **which stage** was responsible is logged.
+3. **`windowed=0` is still called out** at the first Present - not because it causes this
+   failure (log 2 disproves that), but because it is the untested lane and the cost of
+   saying so is one line.
 
-Log signatures of the fix in action:
+## The measurement that actually attributes this
+
+Run the game **flat** once and watch the same counter:
+
+- F10 > untick **"Auto-start VR at launch"** and save, **or** set `autoVr=0` in
+  `%LOCALAPPDATA%\BioshockVR\vrpreset.ini` (game closed).
+- Launch, sit in the main menu ~15 s, then check the log.
 
 ```
-[guard] present-drought watchdog started (windowed=0; diagnose 15s, mono quad 25s, release 40s)
-[guard] PRESENT DROUGHT: a live VR session has received no game frame for 15003 ms ...
-[guard] presents RESUMED (1987 total) after 15003 ms - drought cleared at stage 1
+# if the lane is dead flat too -> the game/install does not present at all.
+#   The mod is not involved. Suspects, in order:
+#     - the 2K overlay: this log shows CSERHelper.dll displacing the mod's
+#       exception filter ('crash: our exception filter had been displaced by
+#       CSERHelper.dll'), i.e. it injects into the process and hooks rendering
+#     - the game's own renderer settings (vsync / refresh / fullscreen state)
+#     - a broken/partial install of the game itself (verify files in Steam)
+# if the lane is alive flat and only dies once VR arms -> the armed VR path
+#   (1t + doubling) starves it, and the guard's stage log is the evidence.
 ```
 
-If the episode instead reads `cleared at stage 3 (VR was released ...)`, the mod has
-saved the session from a hang it could not fix, and the underlying cause is still on
-the machine - collect both logs and open an issue.
+That single A/B splits the remaining search space in one launch, which is why the guard
+prints the remedy referencing it rather than guessing.
 
-## What to do if you are looking at this NOW (v0.8.3 or earlier)
+## Two more facts from log 2 worth keeping
 
-You do not need this branch to play. The lane is the problem, not the code:
+- **`pacetrace` was attached to the WRONG process for the first 80 s** (22:21:57 → 22:22:59,
+  then 23:13:00 → 23:13:46, then the real run from 23:17:30). The first two blocks are a
+  previous process; only the third belongs to this run. Same for the run in log 1. When
+  reading a trace, match its start time against `bioshockvr.log`'s `starting` line.
+- **The mode line says `MT`-free `1T`, yet `submit/s` equals `build/s` and `nested`
+  reaches ~29 000.** So the inline drain consumes every submitted frame; nothing queues
+  up. The pipeline is healthy up to the last step before Present - which is exactly why
+  this needs a *lane* check and not another pipeline check.
 
-1. **Leave exclusive fullscreen.** Run the game **windowed** at a **near-square**
-   resolution (e.g. 2112x2304 / 2704x2704 - not 16:9, not 4K). BioShock 1 reads its
-   resolution only at startup: change it with the F10 picker or `Bioshock.ini`
-   (`[WinDrv.WindowsClient]`, `StartupFullscreen=False`), then restart the game.
-   Answer **No** to the "revert options" prompt at boot.
-2. **Clear stale mod settings** if the above does not stick: close the game, delete
-   `vrpreset.ini`, `hands.ini`, `weapons.ini` and `command.txt` from
-   `%LOCALAPPDATA%\BioshockVR\`, relaunch, then press **VR PRESET 1** in F10.
-3. **Re-select the runtime once** if VDXR is involved: Virtual Desktop > Streaming >
-   OpenXR runtime, set it to something else, apply, set it back to **VDXR** (this
-   rewrites the 32-bit key too), relaunch.
+## For maintainers: the open question
 
-If it still goes black after all three, the drought guard's stage log is exactly what
-the issue needs - attach `bioshockvr.log`, `bioshockvr.prev.log` and `pacetrace.log`.
+Why does this engine stop calling `Present` on this machine in both lanes, minutes into a
+session, while the game thread happily runs 900 builds/s? Pointers already in the tree:
 
-## For maintainers: what is still unknown
+- `docs/bioshock1/ENGINE_NOTES.md` - "the render flush point" and the seven inlined
+  consumers of the flush decision; the forced-inline branch writes the render manager
+  directly (`kMgrThreadedFlagOffset`, `kMgrFlushSeenOffset`).
+- The watchdog thread dump in log 1 shows the **present/first thread parked in
+  `ntdll`** (`ntdll.dll+0x7937C`) with the game thread alive; log 1's second dump shows a
+  thread inside **`bink2w32.dll`** (the Bink video path). Worth reading the full stacks -
+  a `WaitForSingleObject(INFINITE)` on the present side with the game thread running is
+  the same shape as the BS2 wedge documented in `docs/bioshock2/FREEZE_HANDOFF.md`, only
+  at a different site.
+- `2nd=0/s` is *correct* behaviour once presents stop. Do not "fix" the stall guard.
 
-The guard *contains* the failure; it does not yet explain why this engine stops
-calling Present under a 4K exclusive-fullscreen swapchain once the renderer is forced
-in line (`1t`) with stereo doubling armed. Pointers that are already in the tree:
-
-- `docs/bioshock1/ENGINE_NOTES.md` - the flush-point decision chain and its seven
-  inlined consumers; the `1t` hook forces the inline branch by writing the render
-  manager directly (`kMgrThreadedFlagOffset`, `kMgrFlushSeenOffset`), while the
-  engine's own mode stamp never runs.
-- The last two `[reentry]` beats before the drought begins are identical to the ones
-  after it (same tid, same caller RVAs) - so the game thread is not switched lanes
-  mid-run; it simply never reaches a Present again.
-- `submit=850/s` with `2nd=0/s` is the un-doubled shape: the second build is being
-  skipped by a stall guard (`presentDelta == 0`), which is correct behaviour and also
-  the reason stereo never engages once presents stop.
-
-The next useful measurement is the guard's own stage outcome per lane (windowed vs
-exclusive) - that is what the `[guard]` lines are for.
+The next useful artifact is the guard's stage outcome plus the flat A/B result: that pair
+tells us whether to look at the engine's present path or at our own armed path.
