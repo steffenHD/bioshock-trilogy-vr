@@ -35,6 +35,8 @@
 //     headset when the lane still will not come back.
 //   * On recovery the guard logs WHICH stage was responsible.
 
+#include <cstdint>
+
 namespace bvr::vr::guard {
 
 // Called once, from the first recorded frame (the earliest point where both the
