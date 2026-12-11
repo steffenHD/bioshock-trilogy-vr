@@ -1,142 +1,133 @@
-# Present drought - "VR starts, the headset is black"
+# Present drought - "VR starts, the headset is black, F10 does nothing"
 
-Diagnosis page for one specific failure, written from **two** real field logs on the same
-machine (BioShock 1 Remastered, v0.8.3, Quest 3 over Virtual Desktop/VDXR). It is **not**
-the "no OpenXR runtime" case and **not** the "flat floating screen" case - in both of
-those the log says so plainly. Here the mod's log says nothing, which is why it took two
-runs to name it.
+Diagnosis page for one specific failure, written from **three** field logs on the same
+machine (BioShock 1 Remastered v0.8.3, Quest 3 over Virtual Desktop/VDXR). It is **not**
+the "no OpenXR runtime" case and **not** the "flat floating screen" case - in those the
+log says so plainly.
 
-## The two runs
+## The one line that explains everything
 
-| | log 1 | log 2 (this branch, first build) |
-|---|---|---|
-| resolution | 3840x2160 | 2112x2304 (the recommended near-square value) |
-| lane | **exclusive fullscreen** (`windowed=0`) | **windowed** (`windowed=1`) |
-| present chain | dies after the first frame | dies after the first frame |
-
-Same symptom, same numbers, different lane. **Exclusive fullscreen is NOT the
-discriminator** - that hypothesis is dead, and the first draft of this document was wrong
-to lead with it.
-
-## The decisive evidence is in `pacetrace.log`
+In **all three** runs, the frame counter moves exactly once and then freezes - and the
+freeze starts at the exact millisecond of the first Present:
 
 ```
-[23:17:30.364] TRACE ... | presents/s 1 |     <- the one frame that ever went out
-[23:17:31.364] TRACE ... | presents/s 0 |
-[23:17:32.365] TRACE ... | presents/s 0 |
-[23:17:33.193] [b1r] VR PRESET 1: arming the full VR configuration   <- bioshockvr.log
-[23:17:33.300] TRACE ... | presents/s 0 |
-...                       | presents/s 0 |     <- and never again
+23:29:33.105  first Present: backbuffer 2112x2304 format 28, windowed=1
+23:29:33.105  crash: our exception filter had been displaced by 6D682571 [CSERHelper.dll+0x12571]
+23:29:34.548  TRACE ... | presents/s 1 |
+23:29:35.549  TRACE ... | presents/s 0 |      <- and never again, for the whole run
 ```
 
-**The present lane was already dead two seconds before `VR PRESET 1` armed anything.**
-The mod is not the cause of the stop; the mod is a passenger that keeps driving at
-~900 builds/s into a road that no longer exists.
+And it happens with **the VR arm completely inert**. Run 3 was made with `autoVr=0`, so
+`VR PRESET 1` never armed: no `1t`, no stereo doubling, no camera drive. Still one
+present, then zero, still on the CSER line. Meanwhile the game was **playable and visible
+on the desktop** the whole time.
 
-The `2112x2304` line matters too: that is the resolution the docs *recommend*. So neither
-of the two "configuration" explanations in `TROUBLESHOOTING.md` (windowed, near-square)
-is the answer here.
+A game you can play is a game that is presenting. So the presents are happening - they
+are just not happening **through this mod's hook any more**.
 
-## What the mod does on top of the dead lane
+## What a takeover is, mechanically
 
-```
-[reentry] mode=1T drain=900/s flush=0/s forced=900/s build=900/s submit=900/s
-          (nested=29000) 2nd=0/s presents=0/s calcview in=905 out=914/s guardskips=0
-```
+CSERHelper.dll is the 2K/CSER overlay (it also re-arms the process exception filter, which
+is what the log line above is). That class of overlay hooks `IDXGISwapChain::Present` by
+**patching the vtable slot** - the same slot this mod's detour owns. When it wins, every
+presenter that resolves Present through the vtable jumps straight to the real Present:
 
-| field | value | meaning |
-|---|---|---|
-| `build` / `forced` / `drain` | ~900/s | one game thread, building and force-flushing inline |
-| `presents` | **0/s** | no `IDXGISwapChain::Present` at all |
-| `2nd` | 0/s | right-eye build refused - correctly: the no-present stall guard (`presentDelta == 0`) |
-| `submit` == `build` | 900/s | every frame is submitted into the ring and consumed by the inline drain; it just never reaches Present |
-| `guardskips` | 0 | nothing was skipped by the empty-slot guard |
-
-The headset gets exactly one frame, submitted at 23:17:29.494 - the pre-load, black
-screen - and holds it. **That is the entire symptom.**
-
-## Why nothing in the tree noticed
-
-1. **The BS1 reentry watchdog** (`WatchdogMain`, `src/game/bioshock1r/scenedraw.cpp`)
-   fires only when builds AND presents are frozen. Builds were the fastest thing in the
-   process, so it never fired.
-2. **The XR stall watchdog** reports a *stuck present thread*. Here no present thread was
-   running at all.
-3. **The 1 Hz trace** printed `presents/s 0` accurately - into a file read only after
-   the fact.
-
-The missing instrument was the cheap one: *does the present counter ever leave zero?*
-
-## What this branch changes
-
-All fail-soft, all additive; nothing gates a working path.
-
-1. **A lane check** at first Present + 8 s (`[guard] PRESENT LANE DID NOT START`): if the
-   game has presented at most once, one line states it, with foreground/windowed/session
-   state and the flat A/B that attributes it (below). If the lane is healthy it says so
-   once and gets out of the way.
-2. **A present-drought guard** for the case where the lane starts and then starves:
-   - **15 s** - declare it, with the numbers and the session state.
-   - **25 s** - unwind the VR arm (`vrstereo off` = 1t + doubling + camera mode). Log 2
-     measured that dropping the **camera mode alone** recovers nothing: at 23:17:54 the
-     guard dropped it and presents stayed at zero for the next 30 s. `vrstereo off` in
-     BS1 is two atomic stores plus logging, so it is safe off the game thread; the hook
-     install/remove lane is never touched.
-   - **40 s** - release VR; the game is left flat rather than in a black headset.
-   - On recovery, **which stage** was responsible is logged.
-3. **`windowed=0` is still called out** at the first Present - not because it causes this
-   failure (log 2 disproves that), but because it is the untested lane and the cost of
-   saying so is one line.
-
-## The measurement that actually attributes this
-
-Run the game **flat** once and watch the same counter:
-
-- F10 > untick **"Auto-start VR at launch"** and save, **or** set `autoVr=0` in
-  `%LOCALAPPDATA%\BioshockVR\vrpreset.ini` (game closed).
-- Launch, sit in the main menu ~15 s, then check the log.
-
-```
-# if the lane is dead flat too -> the game/install does not present at all.
-#   The mod is not involved. Suspects, in order:
-#     - the 2K overlay: this log shows CSERHelper.dll displacing the mod's
-#       exception filter ('crash: our exception filter had been displaced by
-#       CSERHelper.dll'), i.e. it injects into the process and hooks rendering
-#     - the game's own renderer settings (vsync / refresh / fullscreen state)
-#     - a broken/partial install of the game itself (verify files in Steam)
-# if the lane is alive flat and only dies once VR arms -> the armed VR path
-#   (1t + doubling) starves it, and the guard's stage log is the evidence.
+```mermaid
+flowchart LR
+  A["engine Present call"] --> B{"vtable slot Present"}
+  B -->|before takeover| C["bioshockvr detour<br/>counter, XR quad, F10 overlay"]
+  C --> D["real Present"]
+  B -->|after takeover| D
 ```
 
-That single A/B splits the remaining search space in one launch, which is why the guard
-prints the remedy referencing it rather than guessing.
+Two user-visible symptoms, one cause:
 
-## Two more facts from log 2 worth keeping
+1. **Black headset.** The XR quad is fed from inside the detour. The last frame it ever
+   got was captured *before* the takeover - the pre-load black screen. It is then
+   re-submitted unchanged, forever.
+2. **F10 does nothing.** The overlay is also drawn from inside the detour. Once the slot
+   is taken, it is never drawn and never toggled.
 
-- **`pacetrace` was attached to the WRONG process for the first 80 s** (22:21:57 → 22:22:59,
-  then 23:13:00 → 23:13:46, then the real run from 23:17:30). The first two blocks are a
-  previous process; only the third belongs to this run. Same for the run in log 1. When
-  reading a trace, match its start time against `bioshockvr.log`'s `starting` line.
-- **The mode line says `MT`-free `1T`, yet `submit/s` equals `build/s` and `nested`
-  reaches ~29 000.** So the inline drain consumes every submitted frame; nothing queues
-  up. The pipeline is healthy up to the last step before Present - which is exactly why
-  this needs a *lane* check and not another pipeline check.
+And three log symptoms that were previously read as engine trouble:
 
-## For maintainers: the open question
+- `presents=0/s` while `build`/`forced`/`drain` run ~900/s (the engine is fine),
+- `2nd=0/s` (the stereo stall guard correctly refuses a second build when it sees no
+  presents - not a bug, a consequence),
+- four whole runs of `pacetrace.log` showing `presents/s 0` while the desktop renders.
 
-Why does this engine stop calling `Present` on this machine in both lanes, minutes into a
-session, while the game thread happily runs 900 builds/s? Pointers already in the tree:
+## Why the curves of the last two revisions were wrong
 
-- `docs/bioshock1/ENGINE_NOTES.md` - "the render flush point" and the seven inlined
-  consumers of the flush decision; the forced-inline branch writes the render manager
-  directly (`kMgrThreadedFlagOffset`, `kMgrFlushSeenOffset`).
-- The watchdog thread dump in log 1 shows the **present/first thread parked in
-  `ntdll`** (`ntdll.dll+0x7937C`) with the game thread alive; log 1's second dump shows a
-  thread inside **`bink2w32.dll`** (the Bink video path). Worth reading the full stacks -
-  a `WaitForSingleObject(INFINITE)` on the present side with the game thread running is
-  the same shape as the BS2 wedge documented in `docs/bioshock2/FREEZE_HANDOFF.md`, only
-  at a different site.
-- `2nd=0/s` is *correct* behaviour once presents stop. Do not "fix" the stall guard.
+Being explicit, because both were committed before the evidence arrived:
 
-The next useful artifact is the guard's stage outcome plus the flat A/B result: that pair
-tells us whether to look at the engine's present path or at our own armed path.
+| hypothesis | refuted by |
+|---|---|
+| "4K exclusive fullscreen breaks the swapchain lane" | run 2: windowed 2112x2304, identical |
+| "the armed VR path (1t + doubling) starves the lane" | run 3: `autoVr=0`, never armed, identical |
+| "the engine stopped presenting" | the game is playable on the desktop |
+| "a third-party tool broke it" (likely) | **not refuted** - the CSER line is on every run |
+
+## What this branch does
+
+1. **A lane keeper** (`src/core/hooks/d3d11_hook.cpp`). Every 50 ms it compares the
+   Present slot against this mod's detour - one pointer read, nothing else, zero cost
+   when nothing is wrong. On a mismatch it logs the offending **module name** and
+   re-asserts the detour **on top of** the intruder, so the overlay is *chained
+   underneath* rather than bypassed:
+
+   ```
+   [present] the present lane was RE-ROUTED: the swapchain Present slot now holds 6D68.... [CSERHelper.dll], not this mod's detour. ...
+   [present] present lane RECLAIMED - presents flow through the mod again (...) 
+   ```
+
+   If the re-assert cannot be made to stick, it says so once, in plain words, instead of
+   leaving you with a black headset and no explanation.
+2. **A lane check** at first Present + 8 s (`[guard] PRESENT LANE DID NOT START`),
+   reporting `lane-reroutes=N` so the two cases are distinguishable in one glance:
+   presents stolen by an overlay, versus the engine genuinely not presenting.
+3. **A present-drought guard** for the session case: 15 s declare, 25 s unwind the VR arm
+   (`vrstereo off`), 40 s release VR, and which stage restored the picture.
+4. Exclusive fullscreen is still mentioned at the first Present, but only as the untested
+   lane - it is **not** the cause.
+
+## What to do right now, without any rebuild
+
+1. **Turn the 2K/CSER overlay off and relaunch.** In BioShock 1 it is the in-game
+   "overlay" option (Settings > Graphics/Gameplay depending on build) plus whatever 2K
+   launcher integration is installed. If the desktop game is playable but the headset is
+   black and F10 is dead, this is the first thing to eliminate - you do not need the new
+   build to test it, only the log line count afterwards.
+2. **Anything else that hooks Present is the same class.** Discord, RTSS/MSI Afterburner
+   (RivaTuner), GeForce Experience/ShadowPlay, OBS game capture, ReShade, Special K,
+   Steam in-home overlay, Xbox Game Bar. Test by closing them all, launching, and
+   checking whether `pacetrace.log` now counts up (`presents/s` in the tens).
+3. Keep the 2K overlay off for VR regardless: an overlay that owns Present will always
+   fight the mod for that slot, and this branch's keeper makes it a survivable fight
+   rather than a silent one.
+
+How to confirm which module it is, on the OLD build, without any tools of mine:
+
+```powershell
+# every run that had the problem prints this line at the first Present
+Select-String -Path "$env:LOCALAPPDATA\BioshockVR\bioshockvr.log" -Pattern 'displaced by'
+
+# and the frame counter frozen at 1 next to a live build loop
+Select-String -Path "$env:LOCALAPPDATA\BioshockVR\bioshockvr.log" -Pattern 'presents=0/s' | Select-Object -First 3
+```
+
+If you want the exact intruder rather than the inference: with the new build the
+`[present] ... RE-ROUTED ... [module.dll]` line names it outright.
+
+## For maintainers
+
+- The keeper's repair is a **chain**, not a replacement: `MH_CreateHook(intruder, ...)`
+  with the trampoline going into `g_origPresent` means our detour calls the overlay's,
+  which calls the real Present. Both run; neither is bypassed.
+- The 50 ms cadence plus a single pointer comparison is deliberate: it must be safe on a
+  path where somebody else is actively patching the same slot, and it must cost nothing
+  when nobody is.
+- `MH_DisableHook(slot)` before re-creating is what keeps MinHook from reporting
+  `ALREADY_CREATED`. The keeper retries on the next tick if anything fails.
+- The deeper fix - not depending on the vtable slot at all - would be a Present hook that
+  survives slot squash by construction (an IAT hook on the game module, or hooking
+  `IDXGIFactory::CreateSwapChain` and wrapping the returned object). Not done here: the
+  keeper solves the observed case with less risk to a working install.
