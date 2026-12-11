@@ -1,42 +1,38 @@
 ## In VR the headset is **black** and **F10 does nothing**
 
-**Not the same as the flat screen above.** Here the game may well be **running fine on your
-monitor** while the headset shows one frozen (usually black) image and the F10 overlay
-never appears.
+**Not the same as the flat screen above.** Here the game may keep running while the headset
+shows one frozen, usually black, image and the F10 overlay never appears.
 
-That combination - game playable on the desktop, headset frozen, F10 dead - is almost
-always **another program stealing the game's Present call**, not a broken mod and not a
-broken engine. The message is: *the mod is no longer being told that frames happen*, so it
-cannot copy a frame to the headset (black) and cannot draw its own overlay (dead F10).
+This is a failure of the game's **present** path: the mod draws the headset image and its
+own overlay from inside that path, so when the path stops, both stop - and the headset holds
+the last frame it got.
 
-The 2K/CSER overlay is the known offender in BioShock 1, and the log names it: every
-run with this symptom prints
+Full write-up, including the five hypotheses that turned out to be wrong and the one
+measurement that decides the next step: **`docs/PRESENT_DROUGHT.md`**.
 
-```
-crash: our exception filter had been displaced by ... [CSERHelper.dll+0x12571]
-```
+Three experiments, each one launch, cheapest first:
 
-at the exact millisecond of the first frame. Full write-up: **`docs/PRESENT_DROUGHT.md`**.
-
-What to do, cheapest first:
-
-1. **Turn the in-game 2K overlay off and relaunch.** Settings > the overlay option in the
-game itself. You do not need a new mod build to test this.
-2. **Close every other Present-hooking tool** for one launch: RTSS/MSI Afterburner,
-   GeForce Experience/ShadowPlay, Discord, OBS game capture, ReShade, Special K, Xbox Game
-   Bar. Then launch and check whether the counter counts up:
+1. **Launch FLAT once** and watch whether frames are presented without VR:
+   F10 > untick "Auto-start VR at launch" (or `autoVr=0` in
+   `%LOCALAPPDATA%\BioshockVR\vrpreset.ini` with the game closed), then
    ```powershell
    Get-Content "$env:LOCALAPPDATA\BioshockVR\pacetrace.log" -Tail 5
    ```
-   `presents/s` in the tens instead of `0` means one of them was it.
-3. **Exclusive fullscreen is not the cause** here (a windowed 2112x2304 run behaves the
-   same), but windowed + near-square is still the tested lane - see the section below.
-4. **Stale settings** are still worth clearing once: close the game, delete `vrpreset.ini`,
-   `hands.ini`, `weapons.ini`, `command.txt` from `%LOCALAPPDATA%\BioshockVR\`, relaunch.
+   Tens of presents/s -> flat is fine and the failure is specific to the VR-armed run.
+   Still `0` -> the game is not presenting even without VR, and the mod is a passenger;
+   see the next two points.
+2. **Turn the 2K/CSER overlay off** (in-game overlay setting) and close other
+   Present-hooking tools for one launch: RTSS/Afterburner, GeForce Experience/ShadowPlay,
+   Discord, OBS game capture, ReShade, Special K, Xbox Game Bar.
+3. **Use windowed mode** at a near-square resolution (see the section below). Not because
+   it is known to cause this, but because exclusive fullscreen is the untested lane.
 
-From the `fix/bs1-present-drought-black-screen` branch on, the mod detects this itself: it
-prints `[present] the present lane was RE-ROUTED ... [<module>.dll]` with the offending
-module's name, re-asserts its hook on top of it (chaining, not bypassing), and logs
-`present lane RECLAIMED` when presents flow again. If it cannot recover the lane it says so
-once, in plain words, instead of leaving you with a black headset.
+From the `fix/bs1-present-drought-black-screen` branch on, the mod names the state itself:
+`[guard] PRESENT LANE DID NOT START` (with per-lane counters) or `PRESENT DROUGHT` after
+15 s, then unwinds the VR arm at 25 s and releases VR at 40 s, reporting which step
+restored the picture. That same build logs a `[present] probe` line with DXGI's own present
+count every two seconds - **that line is the one to attach to an issue**, because it
+distinguishes "presents happen but the mod does not see them" from "the process is not
+presenting at all".
 
+## SteamVR / Steam Link: supported through the bundled shim
