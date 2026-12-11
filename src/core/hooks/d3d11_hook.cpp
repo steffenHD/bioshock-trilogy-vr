@@ -44,18 +44,32 @@ std::atomic<bool> g_exclusiveFullscreen{false};
 // (autoVr=0) the same zero appears, while the game stays playable and visible on
 // the desktop. A stopped engine cannot be playable. So the presents are
 // happening on a path this detour is no longer on - an overlay hooked
-// `IDXGISwapChain::Present` by PATCHING THE VTABLE SLOT, which our hook owns, and
+// `IDXGISwapChain::Present` by PATCHING THE VTABLE SLOT that our hook owns, and
 // every presenter that resolves Present through the vtable (the engine, and our
-// own overlay + XR quad, both of which draw inside this detour) jumps straight to
-// the real Present. Our counter freezes at one, and:
+// own overlay + XR quad, both drawn inside this detour) jumps straight to the
+// real Present. Our counter freezes at one, and:
 //   * the headset keeps the single frame captured before the takeover - black;
 //   * the F10 overlay never draws again, because it is drawn from inside this
 //     detour. That is the second half of the user's report, same cause.
 //
-// The keeper re-asserts our detour ON TOP of the current slot contents, so
+// The keeper re-asserts the detour ON TOP of the slot's current contents so
 // whoever wins the race is chained rather than bypassed, and names the module
 // that took the lane.
-void** g_presentSlot = nullptr;         // the vtable slot we hook
+//
+// Address bookkeeping (this is where the first version was wrong, twice):
+//   g_presentSlot    = &vtable[8], i.e. the address OF the Present slot itself,
+//                      so *g_presentSlot reads the function pointer the engine
+//                      will call. `reinterpret_cast<void**>(swapchain)` would
+//                      have been the address of the object's vtable POINTER, not
+//                      the slot - one dereference short.
+//   g_presentTarget  = the real Present function we hooked at install time. It
+//                      is the only handle MinHook accepts for disabling that
+//                      hook, and disabling it is mandatory before chaining:
+//                      otherwise the intruder calls the real Present, which
+//                      still enters this detour, whose tail calls the intruder
+//                      trampoline - unbounded recursion.
+void** g_presentSlot = nullptr;   // address of the vtable Present slot
+void* g_presentTarget = nullptr;  // real Present, the MinHook hook target
 std::atomic<unsigned> g_takeovers{0};
 std::atomic<unsigned> g_slotFixups{0};
 
@@ -142,10 +156,11 @@ HRESULT WINAPI PresentDetour(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
             }
             device->Release();
         }
-        // Remember WHICH slot carries our detour: the keeper below compares its
-        // contents against it, and a differing value means another overlay
-        // patched Present behind our back.
-        g_presentSlot = reinterpret_cast<void**>(swapchain);
+        // Address of the Present SLOT (one dereference into the object), which
+        // is what the keeper polls: *g_presentSlot is the function the engine
+        // is about to call.
+        void** vtable = *reinterpret_cast<void***>(swapchain);
+        g_presentSlot = vtable + 8; // IDXGISwapChain::Present
         // Present-drought watchdog (core): a live session plus zero presents,
         // foreground, is the "VR runs, headset is black" state - it has no
         // other witness in the log, because the engine keeps building frames
@@ -292,6 +307,16 @@ bool FindVTable(void** outPresent, void** outResizeBuffers) {
 // MinHook work when the slot contents changed. It never touches the engine,
 // never takes a lock the game can hold, and does nothing at all on a normal run
 // where no other overlay is loaded.
+//
+// The repair order matters and is not obvious:
+//   1. disable the hook on the ORIGINAL Present target (g_presentTarget). While
+//      that hook is live, the intruder's call into the real Present re-enters
+//      this detour, whose tail would call the intruder again - unbounded
+//      recursion. Disabling first makes the chain a chain.
+//   2. hook the INTRUDER and use g_origPresent as its trampoline, so our detour
+//      calls the overlay's implementation, which calls the real Present.
+//   3. if step 2 fails, put the original hook back, so a failed repair leaves
+//      the mod exactly as it was instead of blind.
 DWORD WINAPI LaneKeeperMain(void*) {
     void* const ours = reinterpret_cast<void*>(&PresentDetour);
     for (;;) {
@@ -305,11 +330,8 @@ DWORD WINAPI LaneKeeperMain(void*) {
             continue; // freed chain / wrong slot layout: try again next tick
         }
         if (current == ours || !current) continue;
+        if (!g_presentTarget || !g_origPresent) continue;
 
-        // Someone patched Present in our slot. Name it, then put our detour back
-        // ON TOP of it so both run: whoever came last is chained, never
-        // bypassed. Re-pointing g_origPresent at the intruder is what makes the
-        // chain work - our detour calls the overlay's, which calls the real one.
         void* const intruder = current;
         if (g_takeovers.fetch_add(1, std::memory_order_relaxed) < 4) {
             BVR_LOG("[present] the present lane was RE-ROUTED: the swapchain Present slot now "
@@ -318,11 +340,11 @@ DWORD WINAPI LaneKeeperMain(void*) {
                     "detour on top of it",
                     intruder, module_of(intruder));
         }
-        if (!g_origPresent) continue;
-        MH_DisableHook(reinterpret_cast<void*>(slot));
+        MH_DisableHook(g_presentTarget);
         if (MH_CreateHook(intruder, reinterpret_cast<void*>(&PresentDetour),
                           reinterpret_cast<void**>(&g_origPresent)) != MH_OK ||
             MH_EnableHook(intruder) != MH_OK) {
+            MH_EnableHook(g_presentTarget); // leave the old lane in place, not nothing
             BVR_LOG("[present] re-assert FAILED (%p [%s]) - the mod cannot see presents while "
                     "that overlay is loaded. Quit the 2K/CSER overlay (or the game's own "
                     "overlay setting) and relaunch",
@@ -333,6 +355,7 @@ DWORD WINAPI LaneKeeperMain(void*) {
                     "(%p [%s] is now chained under it)", intruder, module_of(intruder));
         }
     }
+    return 0;
 }
 
 HANDLE g_keeperThread = nullptr;
@@ -355,6 +378,7 @@ bool install() {
         BVR_LOG("MH_EnableHook failed");
         return false;
     }
+    g_presentTarget = present; // the keepers disable/re-create handle
     BVR_LOG("D3D11 swapchain hooks installed (Present @ %p, ResizeBuffers @ %p)",
             present, resizeBuffers);
     if (!g_keeperThread) {
