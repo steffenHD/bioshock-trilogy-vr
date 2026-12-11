@@ -24,6 +24,7 @@ namespace {
 using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
 using Present1Fn = HRESULT(WINAPI*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 using ResizeBuffersFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using GetLastPresentCountFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT*);
 
 PresentFn g_origPresent = nullptr;
 Present1Fn g_origPresent1 = nullptr;
@@ -34,23 +35,44 @@ std::atomic<uint64_t> g_present1Count{0};
 std::atomic<uint32_t> g_lastPresentTid{0};
 std::atomic<bool> g_exclusiveFullscreen{false};
 
-// ---- TWO present entry points, and why that matters here --------------------
+// ---- the present probe ------------------------------------------------------
 //
-// The field logs left exactly one surviving explanation for "one present, then
-// never again, while the game is fine on the desktop":
+// FIVE HYPOTHESES, FIVE LOGS. Recorded so the next reader does not re-derive them:
 //
-//   `lane-reroutes=0` - the keeper compared the swapchain's Present slot against
-//   what it put there and never saw it change. So nothing squashed that slot,
-//   and nobody bypassed this detour. The engine simply stopped CALLING it.
+//   1. "4K exclusive fullscreen breaks the lane"   - refuted: windowed behaves the same.
+//   2. "the armed VR path starves the lane"        - refuted: autoVr=0 behaves the same.
+//   3. "an overlay squashed Present's vtable slot" - refuted: lane-reroutes=0, the slot
+//                                                    never changed.
+//   4. "the game presents through Present1"        - refuted by this very build: BOTH
+//                                                    entry points are hooked and both
+//                                                    report zero after the first frame.
+//   5. (this one) "the game is not presenting at all" - which is now testable directly,
+//                                                    so it gets measured, not argued.
 //
-// The other entry point on the same object is `IDXGISwapChain1::Present1`. A
-// title, or an overlay that wraps the game's swapchain, can present through
-// Present1 without ever touching Present's slot - and then a Present-only hook
-// sees the first frame (whichever path was used once during boot) and nothing
-// afterwards, which is precisely the observed shape.
+// `IDXGISwapChain::GetLastPresentCount` is DXGI's OWN tally of presents on this object. It
+// is incremented inside the runtime, below every hook, so it is an independent witness:
 //
-// So we hook both. Both feed one recorded-frame path, so the mod's own overlay,
-// HUD capture and XR quad run identically no matter which one the game uses.
+//   mod counters flat + DXGI count GROWING  -> presents ARE happening and this mod is not
+//                                              on the path. The remaining suspect is a
+//                                              caller that resolved Present once, before
+//                                              the hook, and calls it through a cached
+//                                              pointer the vtable no longer routes.
+//   mod counters flat + DXGI count FLAT     -> the process is not presenting. Then the
+//                                              engine is stalled upstream (a renderer
+//                                              wait), and "playable on the desktop" was a
+//                                              stale window, not a live one.
+//
+// `frame_inspector::draw_call_census()` answers the sibling question - is the engine still
+// DRAWING - so the two numbers together separate "renders but never presents" from
+// "stopped drawing" without another guess.
+IDXGISwapChain* g_swapchain{nullptr};   // raw, only touched by the probe + first frame
+std::atomic<unsigned> g_lastDxgiCount{0};
+std::atomic<unsigned> g_dxgiProbes{0};
+
+// ---- the lane keeper --------------------------------------------------------
+//
+// See the header for why both present slots are watched. On a healthy run this costs one
+// pointer read per slot per 50 ms and does nothing else.
 void** g_presentSlot = nullptr;    // &vtable[8]  - IDXGISwapChain::Present
 void** g_present1Slot = nullptr;   // &vtable[22] - IDXGISwapChain1::Present1
 void* g_hookTarget = nullptr;      // what MinHook currently patches (Present)
@@ -83,10 +105,10 @@ void LogSwapchainInfo(IDXGISwapChain* swapchain) {
             desc.BufferDesc.Width, desc.BufferDesc.Height,
             desc.BufferDesc.Format, desc.Windowed, desc.OutputWindow);
 
-    // Informational only: exclusive fullscreen is the untested lane, and the
-    // third field log proved it is NOT the cause of the black headset (a
-    // windowed, near-square run behaves identically). Kept because the line
-    // costs nothing and the lane is still the less tested one.
+    // Informational only: exclusive fullscreen is the untested lane, and the field logs
+    // proved it is NOT the cause of the black headset (a windowed, near-square run
+    // behaves identically). Kept because the line costs nothing and the lane is still the
+    // less tested one.
     if (!desc.Windowed) {
         g_exclusiveFullscreen.store(true, std::memory_order_relaxed);
         BVR_LOG("!!! EXCLUSIVE FULLSCREEN lane (windowed=0): the mod's stereo path is "
@@ -116,14 +138,51 @@ void LogSwapchainInfo(IDXGISwapChain* swapchain) {
     }
 }
 
-// Everything the mod adds to a finished game frame. Called from BOTH present
-// entry points at the same place in the frame, so the two lanes behave
-// identically: frame-inspector boundary, letterbox sample, XR pacing, our
-// overlay, the quad copy, then the HUD lanes, then the game's own present.
-void on_recorded_frame(IDXGISwapChain* swapchain, UINT* syncInterval, UINT* flags,
-                       const char* lane) {
+// One line, once every two seconds, while the lane is suspect. DXGI's own present count is
+// the independent witness (see the note above); the draw census says whether the engine is
+// still drawing. No C++ objects with destructors here: SEH and unwinding do not mix
+// (C2712), and this runs on the keeper thread.
+void probe_present_lane() {
+    IDXGISwapChain* sc = g_swapchain;
+    if (!sc) return;
+
+    UINT dxgiCount = 0;
+    bool got = false;
+    __try {
+        void** vtable = *reinterpret_cast<void***>(sc);
+        GetLastPresentCountFn fn =
+            reinterpret_cast<GetLastPresentCountFn>(vtable[17]); // GetLastPresentCount
+        if (fn && SUCCEEDED(fn(sc, &dxgiCount))) got = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        got = false;
+    }
+    if (!got) return;
+
+    g_dxgiProbes.fetch_add(1, std::memory_order_relaxed);
+    const unsigned previous = g_lastDxgiCount.exchange(dxgiCount, std::memory_order_relaxed);
+    const uint64_t ours = g_presentCount.load(std::memory_order_relaxed) +
+                          g_present1Count.load(std::memory_order_relaxed);
+
+    // Stay quiet unless something moved, or until the lane-check verdict exists.
+    if (dxgiCount == previous && previous != 0) return;
+
+    BVR_LOG("[present] probe: DXGI GetLastPresentCount=%u (+%d since last probe) | this mod "
+            "recorded Present=%llu Present1=%llu | draws so far=%llu. DXGI counts below every "
+            "hook, so a growing number with a flat mod count means presents happen and this "
+            "mod is not on their path; both flat means the process is not presenting at all",
+            dxgiCount, static_cast<int>(dxgiCount - previous),
+            static_cast<unsigned long long>(g_presentCount.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_present1Count.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(bvr::frame_inspector::draw_call_census()));
+}
+
+// Everything the mod adds to a finished game frame. Called from BOTH present entry points
+// at the same place in the frame, so the two lanes behave identically: frame-inspector
+// boundary, letterbox sample, XR pacing, our overlay, the quad copy, then the HUD lanes.
+void on_recorded_frame(IDXGISwapChain* swapchain, const char* lane) {
     (void)lane;
     if (!g_loggedFirstPresent.exchange(true)) {
+        g_swapchain = swapchain;
         LogSwapchainInfo(swapchain); // DR-2: confirms the D3D11 path is live
         ID3D11Device* device = nullptr;
         if (SUCCEEDED(swapchain->GetDevice(IID_PPV_ARGS(&device))) && device) {
@@ -138,17 +197,16 @@ void on_recorded_frame(IDXGISwapChain* swapchain, UINT* syncInterval, UINT* flag
             }
             device->Release();
         }
-        // Slot bookkeeping for the keeper. g_presentSlot is the ADDRESS of the
-        // Present slot (one dereference into the object); the expected values
-        // are what those slots hold right now, so a later difference means
-        // somebody else changed them.
+        // Slot bookkeeping for the keeper. g_presentSlot is the ADDRESS of the Present slot
+        // (one dereference into the object); the expected values are what those slots hold
+        // right now, so a later difference means somebody else changed them.
         void** vtable = *reinterpret_cast<void***>(swapchain);
         g_presentSlot = vtable + 8;   // IDXGISwapChain::Present
         g_present1Slot = vtable + 22; // IDXGISwapChain1::Present1
         g_expectedInSlot.store(*g_presentSlot, std::memory_order_relaxed);
         g_expectedInSlot1.store(*g_present1Slot, std::memory_order_relaxed);
-        // Present-drought watchdog (core). Armed here so it covers every path
-        // that can starve the headset.
+        // Present-drought watchdog (core). Armed here so it covers every path that can
+        // starve the headset.
         DXGI_SWAP_CHAIN_DESC firstDesc{};
         swapchain->GetDesc(&firstDesc);
         vr::guard::on_first_present(firstDesc.Windowed != FALSE, firstDesc.OutputWindow);
@@ -190,19 +248,17 @@ void on_recorded_frame(IDXGISwapChain* swapchain, UINT* syncInterval, UINT* flag
             device->Release();
         }
     }
-    (void)syncInterval;
-    (void)flags;
 }
 
 HRESULT WINAPI PresentDetour(IDXGISwapChain* swapchain, UINT syncInterval, UINT flags) {
     const uint64_t presents = g_presentCount.fetch_add(1, std::memory_order_relaxed);
     g_lastPresentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
-    // Cheap re-arm of our unhandled-exception filter (~every 10 s at 60 fps).
-    // The game, the Steam overlay and the 2K SDK all install theirs after our
-    // DLL attach, and last writer wins - session 23: a tester's crash produced
-    // no dump AND no log line, the exact signature of a displaced filter.
+    // Cheap re-arm of our unhandled-exception filter (~every 10 s at 60 fps). The game, the
+    // Steam overlay and the 2K SDK all install theirs after our DLL attach, and last writer
+    // wins - session 23: a tester's crash produced no dump AND no log line, the exact
+    // signature of a displaced filter.
     if ((presents % 600) == 0) crash::rearm();
-    on_recorded_frame(swapchain, &syncInterval, &flags, "Present");
+    on_recorded_frame(swapchain, "Present");
     vr::set_present_stage("gamePresent"); // the game's own Present - not our code
     HRESULT hr = g_origPresent(swapchain, syncInterval, flags);
     vr::set_present_stage(nullptr);
@@ -214,10 +270,9 @@ HRESULT WINAPI Present1Detour(IDXGISwapChain1* swapchain, UINT syncInterval, UIN
     const uint64_t presents = g_present1Count.fetch_add(1, std::memory_order_relaxed);
     g_lastPresentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
     if ((presents % 600) == 0) crash::rearm();
-    // The record path only reads the swapchain and its device; the Present1-only
-    // arguments travel through this detour untouched.
-    on_recorded_frame(reinterpret_cast<IDXGISwapChain*>(swapchain), &syncInterval, &flags,
-                      "Present1");
+    // The record path only reads the swapchain and its device; Present1's extra argument
+    // travels through this detour untouched.
+    on_recorded_frame(reinterpret_cast<IDXGISwapChain*>(swapchain), "Present1");
     vr::set_present_stage("gamePresent");
     HRESULT hr = g_origPresent1(swapchain, syncInterval, flags, params);
     vr::set_present_stage(nullptr);
@@ -235,15 +290,13 @@ HRESULT WINAPI ResizeBuffersDetour(IDXGISwapChain* swapchain, UINT bufferCount,
     return hr;
 }
 
-// kiero technique: make a throwaway device + swapchain purely to read the
-// shared vtable, then hook its Present/ResizeBuffers slots.
-// NOTE: the frame inspector does NOT take the throwaway context's vtable -
-// context vtables are not shared across devices the way the swapchain's is
+// kiero technique: make a throwaway device + swapchain purely to read the shared vtable,
+// then hook its slots. NOTE: the frame inspector does NOT take the throwaway context's
+// vtable - context vtables are not shared across devices the way the swapchain's is
 // (releasing the dummy freed the vtable we captured -> install-time AV at
-// bioshockvr.dll+0x30BE5, and its Draw slots never matched the game's
-// context, which is why dumps had SetRT events but zero draws). The game's
-// REAL immediate context is grabbed at first Present instead.
-
+// bioshockvr.dll+0x30BE5, and its Draw slots never matched the game's context, which is why
+// dumps had SetRT events but zero draws). The game's REAL immediate context is grabbed at
+// the first recorded frame instead.
 bool FindVTable(void** outPresent, void** outPresent1, void** outResizeBuffers) {
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -298,22 +351,24 @@ bool FindVTable(void** outPresent, void** outPresent1, void** outResizeBuffers) 
 
 // ---- lane keeper thread ----------------------------------------------------
 //
-// One pointer read per slot per 50 ms; it only pays the MinHook work when a slot
-// differs from what this mod last put there. On a healthy run it does nothing.
+// One pointer read per slot per 50 ms; it only pays the MinHook work when a slot differs
+// from what this mod last put there. On a healthy run it does nothing but the probe.
 //
 // The repair order is not obvious:
-//   1. disable the hook on the function currently patched. While that hook is
-//      live, the intruder's call into the same function re-enters this detour,
-//      whose tail calls the intruder trampoline - unbounded recursion.
+//   1. disable the hook on the function currently patched. While that hook is live, the
+//      intruder's call into the same function re-enters this detour, whose tail calls the
+//      intruder trampoline - unbounded recursion.
 //   2. hook the intruder, with the trampoline slot so our detour chains into it.
-//   3. record the new hook target AND the new expected slot contents, so the
-//      next tick does not read our own repair as a fresh takeover (MinHook
-//      patches a prologue; it does not rewrite the vtable slot).
-//   4. on failure put the previous hook back, so a failed repair does not leave
-//      the mod blind.
+//   3. record the new hook target AND the new expected slot contents, so the next tick does
+//      not read our own repair as a fresh takeover (MinHook patches a prologue; it does
+//      not rewrite the vtable slot).
+//   4. on failure put the previous hook back, so a failed repair does not leave the mod
+//      blind.
 DWORD WINAPI LaneKeeperMain(void*) {
+    unsigned tick = 0;
     for (;;) {
         Sleep(50);
+        ++tick;
 
         // --- Present -------------------------------------------------------
         if (g_presentSlot && g_hookTarget && g_origPresent) {
@@ -380,6 +435,9 @@ DWORD WINAPI LaneKeeperMain(void*) {
                 }
             }
         }
+
+        // --- the independent witness, every 2 s ----------------------------
+        if ((tick % 40) == 0) probe_present_lane();
     }
     return 0;
 }
@@ -403,18 +461,13 @@ bool install() {
     }
     g_hookTarget = present;
 
-    // Present1 is the SECOND entry point on the same object, and the reason the
-    // mod saw one frame and then nothing: a title (or an overlay that wraps the
-    // swapchain) that presents through Present1 never touches Present's slot, so
-    // a Present-only hook is simply not on the path. Fail-soft: if it cannot be
+    // Present1 is the SECOND entry point on the same object. Fail-soft: if it cannot be
     // hooked, say so and keep running on Present alone.
     if (MH_CreateHook(present1, reinterpret_cast<void*>(&Present1Detour),
                       reinterpret_cast<void**>(&g_origPresent1)) == MH_OK) {
         g_hookTarget1 = present1;
     } else {
-        BVR_LOG("[present] Present1 could NOT be hooked - only Present is watched. If the "
-                "frame counter still stops after the first frame, the game is presenting "
-                "through Present1 exclusively");
+        BVR_LOG("[present] Present1 could NOT be hooked - only Present is watched");
     }
 
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
@@ -425,8 +478,8 @@ bool install() {
             present, present1, resizeBuffers);
     if (!g_keeperThread) {
         g_keeperThread = CreateThread(nullptr, 0, &LaneKeeperMain, nullptr, 0, nullptr);
-        BVR_LOG("[present] lane keeper %s (watches BOTH present slots against foreign "
-                "takeovers - the CSER/2K overlay is the known offender)",
+        BVR_LOG("[present] lane keeper %s (watches BOTH present slots; probes DXGI's own "
+                "present count every 2 s as an independent witness)",
                 g_keeperThread ? "started" : "FAILED to start");
     }
     return true;
