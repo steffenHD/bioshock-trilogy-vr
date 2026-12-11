@@ -1,31 +1,43 @@
 #pragma once
 // Present-drought guard: the headset-starvation watchdog.
 //
-// WHY THIS EXISTS (field log, BS1 v0.8.3, Quest 3 + VDXR, 4K exclusive
-// fullscreen): the VR session came up, the first frame was submitted, VR PRESET 1
-// armed - and from that moment the game reported `presents=0/s` for minutes
-// while the engine kept building and force-flushing ~850 frames/s
-// (`[reentry] mode=1T drain=850/s forced=850/s build=850/s ... presents=0/s`).
-// Nothing in the mod noticed: the BS1 reentry watchdog only fires when builds
-// AND presents are BOTH frozen, and here builds were the fastest thing in the
-// process. The XR side kept its session healthy (`presents/s 0 submitted/s 0`,
-// 1 Hz trace, laser quad visible), so the headset simply held the ONE stale
-// (pre-load, black) frame forever. To the user that is "VR starts but the picture
-// is black" - with zero log evidence naming it.
+// WHAT THIS IS FOR (v2 - corrected by the second field log)
 //
-// This guard gives that state a name and a bounded, fail-soft way out:
-//   1. it states the drought (with the numbers and the lane it armed on),
-//   2. it drops the head-driven camera so the game falls back to the mono quad,
-//   3. it releases VR entirely so the engine's own present lane can recover,
-// and it says which of the three actually restored presents.
-// Every step is a public, fail-soft core call - nothing here can be worse than
-// the black screen it is reacting to.
+// Log 1 (v0.8.3, 4K EXCLUSIVE fullscreen) and log 2 (the first version of this
+// guard, 2112x2304 WINDOWED) both show the SAME thing, and it is not what the
+// first draft of this file claimed:
 //
-// Modeled on BS2's sidestep lane (docs/bioshock2/FREEZE_HANDOFF.md): when a
-// predicted wedge state is detected, drop the doubling, recover, and re-arm only
-// once the pipeline is provably moving again. The difference here is that the
-// detection signal is the one the field log actually shows (presents flat while
-// the game thread is alive), not a stack signature.
+//   *pacetrace.log* per run:  `TRACE ... presents/s 1` exactly ONCE, then
+//   `presents/s 0` forever - and in log 2 that zero starts at 23:17:31, two
+//   seconds after the first Present and TWO SECONDS BEFORE `VR PRESET 1` arms
+//   anything at 23:17:33. So the engine's present lane dies on its own, before
+//   the mod touches the renderer. Windowed vs exclusive fullscreen is NOT the
+//   discriminator (log 2 is windowed=1 with the recommended near-square
+//   resolution and behaves identically).
+//
+//   *bioshockvr.log* then shows the consequence: `build`/`forced`/`drain` at
+//   900/s on a single game thread, `presents=0/s`, `2nd=0/s` (the second,
+//   right-eye build is correctly refused by the "no present since last build"
+//   stall guard), so stereo never engages and the headset holds the one frame
+//   it was given - the pre-load black screen.
+//
+// The mod therefore must not claim this failure, but it MUST name it, because
+// `presents=0` is a single counter that nothing in the tree was watching.
+//
+// Stages (all patience-gated and foreground-gated; a loading screen legitimately
+// freezes presents, the BS1 soak notes measured >4 s):
+//   * LANE CHECK (first Present + 8 s): if the game has presented at most once,
+//     say so ONCE, with the flat A/B that attributes it. Log-only.
+//   * 15 s of zero presents with a live session: declare the drought.
+//   * 25 s: unwind the VR arm (`vrstereo off` + camera mode off). Log 2 proved
+//     that dropping the camera mode alone changes nothing, so the unwind now
+//     also drops 1t and the doubling - the two things that keep the game thread
+//     spinning at 900 builds/s into a present lane that is not there. Both are
+//     plain flag writes, so this is safe off the game thread; the hook install/
+//     remove lane is NOT used.
+//   * 40 s: release VR entirely (flat), so the user is not left in a black
+//     headset when the engine still will not present.
+//   * On recovery the guard logs WHICH stage was responsible.
 
 namespace bvr::vr::guard {
 
@@ -40,9 +52,10 @@ void stop();
 struct Status {
     bool running = false;
     bool windowed = false;
+    bool laneDead = true;         // <= 1 present 8 s after the first
     unsigned droughts = 0;        // completed drought episodes this run
-    unsigned cameraDrops = 0;     // step 2 taken
-    unsigned releases = 0;        // step 3 taken
+    unsigned unwinds = 0;         // stage 2 taken (VR arm unwound)
+    unsigned releases = 0;        // stage 3 taken
     unsigned lastDroughtMs = 0;   // longest observed present gap, ms
     bool recovered = false;       // the last episode ended with presents back
 };
