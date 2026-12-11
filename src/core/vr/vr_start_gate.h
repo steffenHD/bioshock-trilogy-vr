@@ -17,14 +17,23 @@
 //
 // ONCE PER PROCESS. The gate is spent for good after its first open. A headset
 // reconnect, a HMD standby/wake, or a VR off/on in the overlay must not cost
-// another full delay - that would turn a startup convenience into a bug.
+// another delay - that would turn a startup convenience into a bug.
+//
+// DIAGNOSTIC CONTRACT (2026-12-11 field log). While the gate holds it prints a
+// line every 30 s carrying the elapsed time and its own poll count. The reason
+// is that a Present path can stop being called - an OCCLUDED window makes DXGI
+// return DXGI_STATUS_OCCLUDED and the game stops presenting, which stops every
+// VR entry point with it - and silence from this gate then means "the detour is
+// not running", not "still waiting". Reminders that keep coming with a climbing
+// elapsed time prove the opposite, so the log answers the question instead of
+// posing it.
 //
 // Controls:
-//   vrpreset/env  BVR_VR_START_DELAY=<seconds>   (0 = off; read once, at the
-//                 game's first Present)
-//   seam          `vrstart <seconds>` / `vrstart off` / `vrstart arm` / `vrstart`
+//   env    BVR_VR_START_DELAY=<seconds>   (0 = off; read once, at the game's
+//          first Present)
+//   seam   `vrstart <seconds>` / `vrstart off` / `vrstart arm` / `vrstart`
 //
-// DEFAULT 120 s. The flat harnesses (tools/xrsim-*.ps1, the game-cmd/shot/click
+// DEFAULT 30 s. The flat harnesses (tools/xrsim-*.ps1, the game-cmd/shot/click
 // scripts) want VR immediately, so they set BVR_VR_START_DELAY=0 - see
 // docs/VERIFICATION.md.
 
