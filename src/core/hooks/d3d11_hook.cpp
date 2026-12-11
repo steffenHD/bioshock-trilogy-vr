@@ -34,28 +34,27 @@ std::atomic<bool> g_exclusiveFullscreen{false};
 // ---- the lane keeper --------------------------------------------------------
 //
 // THE FIELD CASE THIS EXISTS FOR (three logs, one machine). Every run shows
-// exactly ONE present and then nothing, forever:
-//
-//   pacetrace: `presents/s 1` once, then `presents/s 0` for the rest of the run
-//   bioshockvr: the same zero at the exact millisecond of the first Present in
-//               ALL THREE runs, and every time on the line
-//               `crash: our exception filter had been displaced by
-//               CSERHelper.dll+0x12571`
-//
+// exactly ONE present and then nothing, forever - and in all three runs the
+// zero starts at the exact millisecond of the first Present, on the line
+// `crash: our exception filter had been displaced by CSERHelper.dll+0x12571`.
 // CSERHelper.dll is the 2K/CSER overlay: it injects into this process and
-// installs its own D3D hooks. An overlay hooks `IDXGISwapChain::Present` by
-// PATCHING THE VTABLE SLOT - which our hook owns - so every presenter that
-// resolves Present through the vtable (the engine, and our own overlay + XR
-// quad, both of which draw inside this detour) silently jumps STRAIGHT TO THE
-// REAL Present. Nobody calls us again, our counter freezes at one, and:
-//   * the headset keeps the single frame we captured before the takeover - black;
+// installs its own D3D hooks.
+//
+// The third log settles what that means: with the VR arm completely inert
+// (autoVr=0) the same zero appears, while the game stays playable and visible on
+// the desktop. A stopped engine cannot be playable. So the presents are
+// happening on a path this detour is no longer on - an overlay hooked
+// `IDXGISwapChain::Present` by PATCHING THE VTABLE SLOT, which our hook owns, and
+// every presenter that resolves Present through the vtable (the engine, and our
+// own overlay + XR quad, both of which draw inside this detour) jumps straight to
+// the real Present. Our counter freezes at one, and:
+//   * the headset keeps the single frame captured before the takeover - black;
 //   * the F10 overlay never draws again, because it is drawn from inside this
-//     detour. That is the second half of the user's report, explained by the
-//     same cause.
+//     detour. That is the second half of the user's report, same cause.
 //
 // The keeper re-asserts our detour ON TOP of the current slot contents, so
 // whoever wins the race is chained rather than bypassed, and names the module
-// that took the lane so the log stops being silent about it.
+// that took the lane.
 void** g_presentSlot = nullptr;         // the vtable slot we hook
 std::atomic<unsigned> g_takeovers{0};
 std::atomic<unsigned> g_slotFixups{0};
@@ -290,9 +289,9 @@ bool FindVTable(void** outPresent, void** outResizeBuffers) {
 // ---- lane keeper thread ----------------------------------------------------
 //
 // Cheap by construction: one pointer read per 50 ms, and it only pays the
-// VirtualProtect + MinHook work when the slot contents changed. It never
-// touches the engine, never takes a lock the game can hold, and does nothing at
-// all on a normal run where no other overlay is loaded.
+// MinHook work when the slot contents changed. It never touches the engine,
+// never takes a lock the game can hold, and does nothing at all on a normal run
+// where no other overlay is loaded.
 DWORD WINAPI LaneKeeperMain(void*) {
     void* const ours = reinterpret_cast<void*>(&PresentDetour);
     for (;;) {
@@ -303,22 +302,23 @@ DWORD WINAPI LaneKeeperMain(void*) {
         __try {
             current = *slot;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            continue; // wrong slot layout / freed chain: try again next tick
+            continue; // freed chain / wrong slot layout: try again next tick
         }
         if (current == ours || !current) continue;
 
-        // Someone patched Present in our slot. Name it, then put our detour
-        // back ON TOP of it so both run: whoever came last is chained, never
-        // bypassed.
+        // Someone patched Present in our slot. Name it, then put our detour back
+        // ON TOP of it so both run: whoever came last is chained, never
+        // bypassed. Re-pointing g_origPresent at the intruder is what makes the
+        // chain work - our detour calls the overlay's, which calls the real one.
         void* const intruder = current;
         if (g_takeovers.fetch_add(1, std::memory_order_relaxed) < 4) {
-            BVR_LOG("[present] the present lane was RE-ROUTED: the swapchain vtable slot now "
-                    "holds %p [%s], not this mod's detour. That is why the frame counter "
-                    "stops at one and the headset/F10 overlay freeze. Re-asserting the "
+            BVR_LOG("[present] the present lane was RE-ROUTED: the swapchain Present slot now "
+                    "holds %p [%s], not this mod's detour. That is why the frame counter stops "
+                    "at one and both the headset and the F10 overlay freeze. Re-asserting the "
                     "detour on top of it",
                     intruder, module_of(intruder));
         }
-        MINHOOK_DISABLE_QUEUE_UNUSED(); // no-op macro guard for older MinHook
+        if (!g_origPresent) continue;
         MH_DisableHook(reinterpret_cast<void*>(slot));
         if (MH_CreateHook(intruder, reinterpret_cast<void*>(&PresentDetour),
                           reinterpret_cast<void**>(&g_origPresent)) != MH_OK ||
@@ -329,7 +329,7 @@ DWORD WINAPI LaneKeeperMain(void*) {
                     intruder, module_of(intruder));
         } else {
             g_slotFixups.fetch_add(1, std::memory_order_relaxed);
-            BVR_LOG("[present] present lane RECLAIMED - presents resume flowing through the mod "
+            BVR_LOG("[present] present lane RECLAIMED - presents flow through the mod again "
                     "(%p [%s] is now chained under it)", intruder, module_of(intruder));
         }
     }
