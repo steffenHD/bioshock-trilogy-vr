@@ -13,7 +13,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi.h>
+#include <dxgi1_2.h>
 #include <MinHook.h>
 
 #include <atomic>
@@ -22,56 +22,41 @@ namespace bvr::d3d11_hook {
 namespace {
 
 using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+using Present1Fn = HRESULT(WINAPI*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 using ResizeBuffersFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 
 PresentFn g_origPresent = nullptr;
+Present1Fn g_origPresent1 = nullptr;
 ResizeBuffersFn g_origResizeBuffers = nullptr;
 std::atomic<bool> g_loggedFirstPresent{false};
 std::atomic<uint64_t> g_presentCount{0};
+std::atomic<uint64_t> g_present1Count{0};
 std::atomic<uint32_t> g_lastPresentTid{0};
 std::atomic<bool> g_exclusiveFullscreen{false};
 
-// ---- the lane keeper --------------------------------------------------------
+// ---- TWO present entry points, and why that matters here --------------------
 //
-// THE FIELD CASE THIS EXISTS FOR (three logs, one machine). Every run shows
-// exactly ONE present and then nothing, forever - and in all three runs the
-// zero starts at the exact millisecond of the first Present, on the line
-// `crash: our exception filter had been displaced by CSERHelper.dll+0x12571`.
-// CSERHelper.dll is the 2K/CSER overlay: it injects into this process and
-// installs its own D3D hooks.
+// The field logs left exactly one surviving explanation for "one present, then
+// never again, while the game is fine on the desktop":
 //
-// The third log settles what that means: with the VR arm completely inert
-// (autoVr=0) the same zero appears, while the game stays playable and visible on
-// the desktop. A stopped engine cannot be playable. So the presents are
-// happening on a path this detour is no longer on - an overlay hooked
-// `IDXGISwapChain::Present` by PATCHING THE VTABLE SLOT that our hook owns, and
-// every presenter that resolves Present through the vtable (the engine, and our
-// own overlay + XR quad, both drawn inside this detour) jumps straight to the
-// real Present. Our counter freezes at one, and:
-//   * the headset keeps the single frame captured before the takeover - black;
-//   * the F10 overlay never draws again, because it is drawn from inside this
-//     detour. That is the second half of the user's report, same cause.
+//   `lane-reroutes=0` - the keeper compared the swapchain's Present slot against
+//   what it put there and never saw it change. So nothing squashed that slot,
+//   and nobody bypassed this detour. The engine simply stopped CALLING it.
 //
-// The keeper re-asserts the detour ON TOP of the slot's current contents so
-// whoever wins the race is chained rather than bypassed, and names the module
-// that took the lane.
+// The other entry point on the same object is `IDXGISwapChain1::Present1`. A
+// title, or an overlay that wraps the game's swapchain, can present through
+// Present1 without ever touching Present's slot - and then a Present-only hook
+// sees the first frame (whichever path was used once during boot) and nothing
+// afterwards, which is precisely the observed shape.
 //
-// Address bookkeeping (where the first two attempts went wrong):
-//   g_presentSlot   = &vtable[8], the address OF the Present slot, so
-//                     *g_presentSlot is the function the engine will call.
-//                     `reinterpret_cast<void**>(swapchain)` is the address of the
-//                     object's vtable POINTER instead - one dereference short.
-//   g_hookTarget    = the function MinHook currently patches. It starts as the
-//                     real Present and becomes the intruder after a repair;
-//                     MH_DisableHook only accepts this, never the slot address.
-//   g_expectedInSlot = what the slot is SUPPOSED to hold right now. After a
-//                     repair the slot still holds the intruder (MinHook patches
-//                     its prologue, it does not rewrite the slot), so comparing
-//                     against our own detour would report a fresh takeover every
-//                     50 ms and rebuild the hook forever.
-void** g_presentSlot = nullptr;
-void* g_hookTarget = nullptr;
+// So we hook both. Both feed one recorded-frame path, so the mod's own overlay,
+// HUD capture and XR quad run identically no matter which one the game uses.
+void** g_presentSlot = nullptr;    // &vtable[8]  - IDXGISwapChain::Present
+void** g_present1Slot = nullptr;   // &vtable[22] - IDXGISwapChain1::Present1
+void* g_hookTarget = nullptr;      // what MinHook currently patches (Present)
+void* g_hookTarget1 = nullptr;     // ... and Present1, if it was hookable
 std::atomic<void*> g_expectedInSlot{nullptr};
+std::atomic<void*> g_expectedInSlot1{nullptr};
 std::atomic<unsigned> g_takeovers{0};
 std::atomic<unsigned> g_slotFixups{0};
 
@@ -131,20 +116,15 @@ void LogSwapchainInfo(IDXGISwapChain* swapchain) {
     }
 }
 
-HRESULT WINAPI PresentDetour(IDXGISwapChain* swapchain, UINT syncInterval, UINT flags) {
-    const uint64_t presents = g_presentCount.fetch_add(1, std::memory_order_relaxed);
-    g_lastPresentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
-    // Cheap re-arm of our unhandled-exception filter (~every 10 s at 60 fps).
-    // The game, the Steam overlay and the 2K SDK all install theirs after our
-    // DLL attach, and last writer wins - session 23: a tester's crash produced
-    // no dump AND no log line, the exact signature of a displaced filter.
-    if ((presents % 600) == 0) crash::rearm();
+// Everything the mod adds to a finished game frame. Called from BOTH present
+// entry points at the same place in the frame, so the two lanes behave
+// identically: frame-inspector boundary, letterbox sample, XR pacing, our
+// overlay, the quad copy, then the HUD lanes, then the game's own present.
+void on_recorded_frame(IDXGISwapChain* swapchain, UINT* syncInterval, UINT* flags,
+                       const char* lane) {
+    (void)lane;
     if (!g_loggedFirstPresent.exchange(true)) {
         LogSwapchainInfo(swapchain); // DR-2: confirms the D3D11 path is live
-        // Frame inspector hooks onto the GAME's immediate context (fail-soft;
-        // one attempt). Its vtable is the one real draws dispatch through -
-        // the throwaway device's context vtable is neither shared nor
-        // outlives its device (see FindVTable note).
         ID3D11Device* device = nullptr;
         if (SUCCEEDED(swapchain->GetDevice(IID_PPV_ARGS(&device))) && device) {
             ID3D11DeviceContext* context = nullptr;
@@ -158,39 +138,25 @@ HRESULT WINAPI PresentDetour(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
             }
             device->Release();
         }
-        // Address of the Present SLOT (one dereference into the object), which
-        // is what the keeper polls: *g_presentSlot is the function the engine
-        // is about to call.
+        // Slot bookkeeping for the keeper. g_presentSlot is the ADDRESS of the
+        // Present slot (one dereference into the object); the expected values
+        // are what those slots hold right now, so a later difference means
+        // somebody else changed them.
         void** vtable = *reinterpret_cast<void***>(swapchain);
-        g_presentSlot = vtable + 8; // IDXGISwapChain::Present
+        g_presentSlot = vtable + 8;   // IDXGISwapChain::Present
+        g_present1Slot = vtable + 22; // IDXGISwapChain1::Present1
         g_expectedInSlot.store(*g_presentSlot, std::memory_order_relaxed);
-        // Present-drought watchdog (core): a live session plus zero presents,
-        // foreground, is the "VR runs, headset is black" state - it has no
-        // other witness in the log, because the engine keeps building frames
-        // and the XR side keeps its session healthy. Armed from the first
-        // Present so it covers every path that can starve the headset.
+        g_expectedInSlot1.store(*g_present1Slot, std::memory_order_relaxed);
+        // Present-drought watchdog (core). Armed here so it covers every path
+        // that can starve the headset.
         DXGI_SWAP_CHAIN_DESC firstDesc{};
         swapchain->GetDesc(&firstDesc);
         vr::guard::on_first_present(firstDesc.Windowed != FALSE, firstDesc.OutputWindow);
     }
-    // Command seam, for adapters with no engine hook to poll from (session 35).
-    // No-op unless an adapter armed the Present pump, so BS1 and BS2 - which
-    // poll from their own camera hooks - see one atomic load and nothing else.
-    // Ahead of the frame boundary so a `dumpframe` arms for the NEXT frame
-    // rather than half of this one.
     command::poll_from_present(GetTickCount64());
-    // Frame boundary first: finalize any armed dump, then suppress our own
-    // overlay/VR draws for the rest of the detour so they never enter a dump.
-    // Session 34: stamp every segment of this detour. The BS2 stereo hang wedges
-    // the present thread OUTSIDE the VR module's own spans, so the pace trace
-    // could see only "-" and said nothing at all. These names are what turn a
-    // silent freeze into a named one.
     vr::set_present_stage("inspector");
     frame_inspector::on_present(swapchain);
     frame_inspector::ScopedSuppress suppress;
-    // Letterbox sampling BEFORE any of our additions touch the backbuffer
-    // (overlay draw, mirror re-blit, window HUD composite) - the frame here
-    // is pure game pixels (session 22 round 3).
     vr::set_present_stage("letterbox");
     {
         ID3D11Device* device = nullptr;
@@ -211,9 +177,6 @@ HRESULT WINAPI PresentDetour(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
     vr::set_present_stage("vrEnd");
     vr::on_present_end(swapchain);   // copies the finished frame (incl. overlay) to the quad
     vr::set_present_stage("hudPresent");
-    // HUD capture rolls LAST: every consumer of the redirected HUD RT (eye
-    // capture, window composite, quad copy - all inside on_present_end) has
-    // run by now; this clears the RT and resets the interval classifier.
     {
         ID3D11Device* device = nullptr;
         if (SUCCEEDED(swapchain->GetDevice(IID_PPV_ARGS(&device))) && device) {
@@ -227,8 +190,36 @@ HRESULT WINAPI PresentDetour(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
             device->Release();
         }
     }
+    (void)syncInterval;
+    (void)flags;
+}
+
+HRESULT WINAPI PresentDetour(IDXGISwapChain* swapchain, UINT syncInterval, UINT flags) {
+    const uint64_t presents = g_presentCount.fetch_add(1, std::memory_order_relaxed);
+    g_lastPresentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    // Cheap re-arm of our unhandled-exception filter (~every 10 s at 60 fps).
+    // The game, the Steam overlay and the 2K SDK all install theirs after our
+    // DLL attach, and last writer wins - session 23: a tester's crash produced
+    // no dump AND no log line, the exact signature of a displaced filter.
+    if ((presents % 600) == 0) crash::rearm();
+    on_recorded_frame(swapchain, &syncInterval, &flags, "Present");
     vr::set_present_stage("gamePresent"); // the game's own Present - not our code
     HRESULT hr = g_origPresent(swapchain, syncInterval, flags);
+    vr::set_present_stage(nullptr);
+    return hr;
+}
+
+HRESULT WINAPI Present1Detour(IDXGISwapChain1* swapchain, UINT syncInterval, UINT flags,
+                              const DXGI_PRESENT_PARAMETERS* params) {
+    const uint64_t presents = g_present1Count.fetch_add(1, std::memory_order_relaxed);
+    g_lastPresentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    if ((presents % 600) == 0) crash::rearm();
+    // The record path only reads the swapchain and its device; the Present1-only
+    // arguments travel through this detour untouched.
+    on_recorded_frame(reinterpret_cast<IDXGISwapChain*>(swapchain), &syncInterval, &flags,
+                      "Present1");
+    vr::set_present_stage("gamePresent");
+    HRESULT hr = g_origPresent1(swapchain, syncInterval, flags, params);
     vr::set_present_stage(nullptr);
     return hr;
 }
@@ -253,7 +244,7 @@ HRESULT WINAPI ResizeBuffersDetour(IDXGISwapChain* swapchain, UINT bufferCount,
 // context, which is why dumps had SetRT events but zero draws). The game's
 // REAL immediate context is grabbed at first Present instead.
 
-bool FindVTable(void** outPresent, void** outResizeBuffers) {
+bool FindVTable(void** outPresent, void** outPresent1, void** outResizeBuffers) {
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = DefWindowProcW;
@@ -290,6 +281,7 @@ bool FindVTable(void** outPresent, void** outResizeBuffers) {
     if (SUCCEEDED(hr) && swapchain) {
         void** vtable = *reinterpret_cast<void***>(swapchain);
         *outPresent = vtable[8];         // IDXGISwapChain::Present
+        *outPresent1 = vtable[22];       // IDXGISwapChain1::Present1
         *outResizeBuffers = vtable[13];  // IDXGISwapChain::ResizeBuffers
         ok = true;
     } else {
@@ -306,64 +298,87 @@ bool FindVTable(void** outPresent, void** outResizeBuffers) {
 
 // ---- lane keeper thread ----------------------------------------------------
 //
-// Cheap by construction: one pointer read per 50 ms, and it only pays the
-// MinHook work when the slot contents changed. It never touches the engine,
-// never takes a lock the game can hold, and does nothing at all on a normal run
-// where no other overlay is loaded.
+// One pointer read per slot per 50 ms; it only pays the MinHook work when a slot
+// differs from what this mod last put there. On a healthy run it does nothing.
 //
-// The repair order matters and is not obvious:
-//   1. disable the hook on the function we currently patch (g_hookTarget). While
-//      that hook is live, the intruder's call into the real Present re-enters
-//      this detour, whose tail calls the intruder trampoline - unbounded
-//      recursion. Disabling first is what makes the chain a chain.
-//   2. hook the INTRUDER with g_origPresent as its trampoline, so our detour
-//      calls the overlay's implementation, which calls the real Present.
-//   3. record both the new hook target and the new expected slot contents, so
-//      the next tick does not read our own repair as another takeover.
-//   4. if step 2 fails, put the previous hook back, so a failed repair leaves
-//      the mod exactly as it was instead of blind.
+// The repair order is not obvious:
+//   1. disable the hook on the function currently patched. While that hook is
+//      live, the intruder's call into the same function re-enters this detour,
+//      whose tail calls the intruder trampoline - unbounded recursion.
+//   2. hook the intruder, with the trampoline slot so our detour chains into it.
+//   3. record the new hook target AND the new expected slot contents, so the
+//      next tick does not read our own repair as a fresh takeover (MinHook
+//      patches a prologue; it does not rewrite the vtable slot).
+//   4. on failure put the previous hook back, so a failed repair does not leave
+//      the mod blind.
 DWORD WINAPI LaneKeeperMain(void*) {
     for (;;) {
         Sleep(50);
-        void** slot = g_presentSlot;
-        if (!slot) continue;
-        void* current = nullptr;
-        __try {
-            current = *slot;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            continue; // freed chain / wrong slot layout: try again next tick
-        }
-        if (!current) continue;
-        if (current == g_expectedInSlot.load(std::memory_order_relaxed)) continue;
-        if (!g_hookTarget || !g_origPresent) continue;
 
-        // Someone restored or replaced the slot. Name it, then put the detour
-        // back on top of whatever is there now.
-        void* const intruder = current;
-        if (g_takeovers.fetch_add(1, std::memory_order_relaxed) < 4) {
-            BVR_LOG("[present] the present lane was RE-ROUTED: the swapchain Present slot now "
-                    "holds %p [%s], not the function this mod had chained. That is why the "
-                    "frame counter stops and both the headset and the F10 overlay freeze. "
-                    "Re-asserting the detour on top of it",
-                    intruder, module_of(intruder));
+        // --- Present -------------------------------------------------------
+        if (g_presentSlot && g_hookTarget && g_origPresent) {
+            void* current = nullptr;
+            __try {
+                current = *g_presentSlot;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                current = nullptr;
+            }
+            if (current && current != g_expectedInSlot.load(std::memory_order_relaxed)) {
+                void* const intruder = current;
+                if (g_takeovers.fetch_add(1, std::memory_order_relaxed) < 4)
+                    BVR_LOG("[present] Present slot RE-ROUTED -> %p [%s]; chaining the detour "
+                            "on top of it",
+                            intruder, module_of(intruder));
+                void* const previous = g_hookTarget;
+                MH_DisableHook(previous);
+                if (MH_CreateHook(intruder, reinterpret_cast<void*>(&PresentDetour),
+                                  reinterpret_cast<void**>(&g_origPresent)) != MH_OK ||
+                    MH_EnableHook(intruder) != MH_OK) {
+                    MH_EnableHook(previous);
+                    g_expectedInSlot.store(intruder, std::memory_order_relaxed);
+                    BVR_LOG("[present] re-assert FAILED on Present (%p [%s])", intruder,
+                            module_of(intruder));
+                } else {
+                    g_hookTarget = intruder;
+                    g_expectedInSlot.store(intruder, std::memory_order_relaxed);
+                    g_slotFixups.fetch_add(1, std::memory_order_relaxed);
+                    BVR_LOG("[present] Present lane RECLAIMED (%p [%s] chained under it)",
+                            intruder, module_of(intruder));
+                }
+            }
         }
-        void* const previousTarget = g_hookTarget;
-        MH_DisableHook(previousTarget);
-        if (MH_CreateHook(intruder, reinterpret_cast<void*>(&PresentDetour),
-                          reinterpret_cast<void**>(&g_origPresent)) != MH_OK ||
-            MH_EnableHook(intruder) != MH_OK) {
-            MH_EnableHook(previousTarget); // leave the old lane in place, not nothing
-            g_expectedInSlot.store(intruder, std::memory_order_relaxed); // stop retrying it
-            BVR_LOG("[present] re-assert FAILED (%p [%s]) - the mod will not see presents while "
-                    "that module owns the slot. Quit the 2K/CSER overlay (or the game's own "
-                    "overlay setting) and relaunch",
-                    intruder, module_of(intruder));
-        } else {
-            g_hookTarget = intruder;
-            g_expectedInSlot.store(intruder, std::memory_order_relaxed);
-            g_slotFixups.fetch_add(1, std::memory_order_relaxed);
-            BVR_LOG("[present] present lane RECLAIMED - presents flow through the mod again "
-                    "(%p [%s] is now chained under it)", intruder, module_of(intruder));
+
+        // --- Present1 ------------------------------------------------------
+        if (g_present1Slot && g_hookTarget1 && g_origPresent1) {
+            void* current = nullptr;
+            __try {
+                current = *g_present1Slot;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                current = nullptr;
+            }
+            if (current && current != g_expectedInSlot1.load(std::memory_order_relaxed)) {
+                void* const intruder = current;
+                if (g_takeovers.fetch_add(1, std::memory_order_relaxed) < 4)
+                    BVR_LOG("[present] Present1 slot RE-ROUTED -> %p [%s]; chaining the detour "
+                            "on top of it",
+                            intruder, module_of(intruder));
+                void* const previous = g_hookTarget1;
+                MH_DisableHook(previous);
+                if (MH_CreateHook(intruder, reinterpret_cast<void*>(&Present1Detour),
+                                  reinterpret_cast<void**>(&g_origPresent1)) != MH_OK ||
+                    MH_EnableHook(intruder) != MH_OK) {
+                    MH_EnableHook(previous);
+                    g_expectedInSlot1.store(intruder, std::memory_order_relaxed);
+                    BVR_LOG("[present] re-assert FAILED on Present1 (%p [%s])", intruder,
+                            module_of(intruder));
+                } else {
+                    g_hookTarget1 = intruder;
+                    g_expectedInSlot1.store(intruder, std::memory_order_relaxed);
+                    g_slotFixups.fetch_add(1, std::memory_order_relaxed);
+                    BVR_LOG("[present] Present1 lane RECLAIMED (%p [%s] chained under it)",
+                            intruder, module_of(intruder));
+                }
+            }
         }
     }
     return 0;
@@ -375,8 +390,9 @@ HANDLE g_keeperThread = nullptr;
 
 bool install() {
     void* present = nullptr;
+    void* present1 = nullptr;
     void* resizeBuffers = nullptr;
-    if (!FindVTable(&present, &resizeBuffers)) return false;
+    if (!FindVTable(&present, &present1, &resizeBuffers)) return false;
 
     if (MH_CreateHook(present, reinterpret_cast<void*>(&PresentDetour),
                       reinterpret_cast<void**>(&g_origPresent)) != MH_OK ||
@@ -385,16 +401,31 @@ bool install() {
         BVR_LOG("MH_CreateHook failed for swapchain hooks");
         return false;
     }
+    g_hookTarget = present;
+
+    // Present1 is the SECOND entry point on the same object, and the reason the
+    // mod saw one frame and then nothing: a title (or an overlay that wraps the
+    // swapchain) that presents through Present1 never touches Present's slot, so
+    // a Present-only hook is simply not on the path. Fail-soft: if it cannot be
+    // hooked, say so and keep running on Present alone.
+    if (MH_CreateHook(present1, reinterpret_cast<void*>(&Present1Detour),
+                      reinterpret_cast<void**>(&g_origPresent1)) == MH_OK) {
+        g_hookTarget1 = present1;
+    } else {
+        BVR_LOG("[present] Present1 could NOT be hooked - only Present is watched. If the "
+                "frame counter still stops after the first frame, the game is presenting "
+                "through Present1 exclusively");
+    }
+
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
         BVR_LOG("MH_EnableHook failed");
         return false;
     }
-    g_hookTarget = present; // what the keeper disables/re-creates
-    BVR_LOG("D3D11 swapchain hooks installed (Present @ %p, ResizeBuffers @ %p)",
-            present, resizeBuffers);
+    BVR_LOG("D3D11 swapchain hooks installed (Present @ %p, Present1 @ %p, ResizeBuffers @ %p)",
+            present, present1, resizeBuffers);
     if (!g_keeperThread) {
         g_keeperThread = CreateThread(nullptr, 0, &LaneKeeperMain, nullptr, 0, nullptr);
-        BVR_LOG("[present] lane keeper %s (watches the Present slot against foreign overlay "
+        BVR_LOG("[present] lane keeper %s (watches BOTH present slots against foreign "
                 "takeovers - the CSER/2K overlay is the known offender)",
                 g_keeperThread ? "started" : "FAILED to start");
     }
@@ -407,6 +438,10 @@ uint32_t last_present_tid() {
 
 uint64_t present_count() {
     return g_presentCount.load(std::memory_order_relaxed);
+}
+
+uint64_t present1_count() {
+    return g_present1Count.load(std::memory_order_relaxed);
 }
 
 unsigned present_lane_takeovers() {
