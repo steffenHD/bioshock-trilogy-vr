@@ -1,7 +1,38 @@
-﻿# Release notes
+# Release notes
 
 Newest first. The version is read from `CMakeLists.txt` by `tools/package.ps1`, so the zip
 name, the DLL banner and the tag cannot disagree.
+
+## v0.8.4 - VR starts two minutes after the game
+
+**VR now comes up two minutes after the game launches, not at the first frame.** The engine's
+first seconds - shader warmup, the startup movie, the first level load - are its most fragile
+stretch, and a VR session that opens inside them owns the window's presentation for the whole
+of it. Deferring keeps that stretch flat, and VR comes up on an already-running game.
+
+What is deferred is the **XR session** - the thing that takes over the game's frame pacing.
+Runtime detection, the 32-bit presence check and the bundled SteamVR-shim fallback still run
+exactly where they did, so every troubleshooting path in TROUBLESHOOTING.md behaves as before;
+if the mod cannot find a runtime, it still says so immediately.
+
+Only the **first** start of a game session is delayed. A headset standby/wake, a runtime
+reconnect, or switching "VR enabled" off and on in the F10 overlay bring VR straight back - the
+delay is spent once, deliberately, so it cannot turn into a wait every time the headset is
+briefly unhappy.
+
+### Changing the wait
+
+- **Live:** write `vrstart <seconds>` to `command.txt` in `%LOCALAPPDATA%\BioshockVR\`
+  (`vrstart off` = start immediately, `vrstart arm` re-arms the gate, bare `vrstart` prints
+  the state). The same file takes `vrpace`, `vrcine`, `vrhud` and the rest - it is polled once
+  a second by the mod and shipped in `tools/game-cmd.ps1`.
+- **Per launch:** set the environment variable `BVR_VR_START_DELAY=<seconds>` before the game
+  starts (`BVR_VR_START_DELAY=0` restores the old immediate start).
+- The log prints one line when VR is being held back and another when the gate opens, both
+  prefixed `vrstart:`, so a report about "VR never started" is answerable in one look.
+
+Everything else in v0.8.3 is unchanged: the BioShock 2 left-eye flicker fix, the BioShock 1
+save-load crash fix, and all three games.
 
 ## v0.8.3 - hotfix: the left-eye flicker in BioShock 2
 
