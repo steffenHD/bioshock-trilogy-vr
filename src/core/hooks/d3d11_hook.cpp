@@ -9,6 +9,7 @@
 #include "core/util/diag.h"
 #include "core/util/log.h"
 #include "core/vr/openxr_runtime.h"
+#include "core/vr/present_guard.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -28,6 +29,7 @@ ResizeBuffersFn g_origResizeBuffers = nullptr;
 std::atomic<bool> g_loggedFirstPresent{false};
 std::atomic<uint64_t> g_presentCount{0};
 std::atomic<uint32_t> g_lastPresentTid{0};
+std::atomic<bool> g_exclusiveFullscreen{false};
 
 void LogSwapchainInfo(IDXGISwapChain* swapchain) {
     DXGI_SWAP_CHAIN_DESC desc{};
@@ -35,6 +37,21 @@ void LogSwapchainInfo(IDXGISwapChain* swapchain) {
     BVR_LOG("first Present: backbuffer %ux%u format %u, windowed=%d, hwnd=%p",
             desc.BufferDesc.Width, desc.BufferDesc.Height,
             desc.BufferDesc.Format, desc.Windowed, desc.OutputWindow);
+
+    // Field log (BS1 v0.8.3, Quest 3 + VDXR, 3840x2160): windowed=0 - the
+    // game was in exclusive fullscreen, the lane the docs call untested and the
+    // known source of "the resolution never changes". That run then lost its
+    // present chain entirely after VR armed (presents=0/s while the engine kept
+    // building ~850 frames/s) and the headset held one black frame. This line
+    // is the earliest honest chance to say so, in the log, before the user has
+    // to guess.
+    if (!desc.Windowed) {
+        g_exclusiveFullscreen.store(true, std::memory_order_relaxed);
+        BVR_LOG("!!! EXCLUSIVE FULLSCREEN lane (windowed=0): the mod's stereo path is "
+                "tested WINDOWED only. Switch to windowed (F10 resolution picker; "
+                "BioShock 1 reads the config only at startup, so restart after "
+                "changing it) if VR starts but the headset picture stays black");
+    }
 
     ID3D11Device* device = nullptr;
     if (SUCCEEDED(swapchain->GetDevice(IID_PPV_ARGS(&device)))) {
@@ -84,6 +101,14 @@ HRESULT WINAPI PresentDetour(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
             }
             device->Release();
         }
+        // Present-drought watchdog (core): a live session plus zero presents,
+        // foreground, is the "VR runs, headset is black" state - it has no
+        // other witness in the log, because the engine keeps building frames
+        // and the XR side keeps its session healthy. Armed from the first
+        // Present so it covers every path that can starve the headset.
+        DXGI_SWAP_CHAIN_DESC firstDesc{};
+        swapchain->GetDesc(&firstDesc);
+        vr::guard::on_first_present(firstDesc.Windowed != FALSE, firstDesc.OutputWindow);
     }
     // Command seam, for adapters with no engine hook to poll from (session 35).
     // No-op unless an adapter armed the Present pump, so BS1 and BS2 - which
@@ -245,6 +270,10 @@ uint32_t last_present_tid() {
 
 uint64_t present_count() {
     return g_presentCount.load(std::memory_order_relaxed);
+}
+
+bool exclusive_fullscreen_at_first_present() {
+    return g_exclusiveFullscreen.load(std::memory_order_relaxed);
 }
 
 } // namespace bvr::d3d11_hook
