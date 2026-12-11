@@ -3,9 +3,9 @@
 Newest first. The version is read from `CMakeLists.txt` by `tools/package.ps1`, so the zip
 name, the DLL banner and the tag cannot disagree.
 
-## v0.8.4 - VR starts two minutes after the game
+## v0.8.4 - VR starts 30 seconds after the game
 
-**VR now comes up two minutes after the game launches, not at the first frame.** The engine's
+**VR now comes up 30 seconds after the game launches, not at the first frame.** The engine's
 first seconds - shader warmup, the startup movie, the first level load - are its most fragile
 stretch, and a VR session that opens inside them owns the window's presentation for the whole
 of it. Deferring keeps that stretch flat, and VR comes up on an already-running game.
@@ -28,8 +28,16 @@ briefly unhappy.
   a second by the mod and shipped in `tools/game-cmd.ps1`.
 - **Per launch:** set the environment variable `BVR_VR_START_DELAY=<seconds>` before the game
   starts (`BVR_VR_START_DELAY=0` restores the old immediate start).
-- The log prints one line when VR is being held back and another when the gate opens, both
-  prefixed `vrstart:`, so a report about "VR never started" is answerable in one look.
+
+### If VR does not appear, the log now says which of two things went wrong
+
+The log prints `vrstart:` when it holds VR back and again when the gate opens. While it holds,
+it **repeats every 30 seconds** with the elapsed time and how many times it has been polled.
+That second half matters: a game whose window is fully hidden stops presenting altogether
+(DXGI reports the surface occluded and the engine skips the Present call), and with it every VR
+entry point - so "no further `vrstart:` lines at all" means the game stopped presenting, while
+"reminders keep arriving with the clock climbing" means the gate is alive and only waiting.
+One line at startup could not tell those apart.
 
 Everything else in v0.8.3 is unchanged: the BioShock 2 left-eye flicker fix, the BioShock 1
 save-load crash fix, and all three games.
