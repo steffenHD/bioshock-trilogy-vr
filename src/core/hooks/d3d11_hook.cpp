@@ -31,6 +31,51 @@ std::atomic<uint64_t> g_presentCount{0};
 std::atomic<uint32_t> g_lastPresentTid{0};
 std::atomic<bool> g_exclusiveFullscreen{false};
 
+// ---- the lane keeper --------------------------------------------------------
+//
+// THE FIELD CASE THIS EXISTS FOR (three logs, one machine). Every run shows
+// exactly ONE present and then nothing, forever:
+//
+//   pacetrace: `presents/s 1` once, then `presents/s 0` for the rest of the run
+//   bioshockvr: the same zero at the exact millisecond of the first Present in
+//               ALL THREE runs, and every time on the line
+//               `crash: our exception filter had been displaced by
+//               CSERHelper.dll+0x12571`
+//
+// CSERHelper.dll is the 2K/CSER overlay: it injects into this process and
+// installs its own D3D hooks. An overlay hooks `IDXGISwapChain::Present` by
+// PATCHING THE VTABLE SLOT - which our hook owns - so every presenter that
+// resolves Present through the vtable (the engine, and our own overlay + XR
+// quad, both of which draw inside this detour) silently jumps STRAIGHT TO THE
+// REAL Present. Nobody calls us again, our counter freezes at one, and:
+//   * the headset keeps the single frame we captured before the takeover - black;
+//   * the F10 overlay never draws again, because it is drawn from inside this
+//     detour. That is the second half of the user's report, explained by the
+//     same cause.
+//
+// The keeper re-asserts our detour ON TOP of the current slot contents, so
+// whoever wins the race is chained rather than bypassed, and names the module
+// that took the lane so the log stops being silent about it.
+void** g_presentSlot = nullptr;         // the vtable slot we hook
+std::atomic<unsigned> g_takeovers{0};
+std::atomic<unsigned> g_slotFixups{0};
+
+const char* module_of(void* address) {
+    HMODULE module = nullptr;
+    if (!address || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                        static_cast<LPCWSTR>(address), &module) ||
+        !module)
+        return "?";
+    static char name[MAX_PATH];
+    name[0] = '\0';
+    GetModuleFileNameA(module, name, sizeof name);
+    const char* slash = name;
+    for (const char* p = name; *p; ++p)
+        if (*p == '\\' || *p == '/') slash = p + 1;
+    return slash;
+}
+
 void LogSwapchainInfo(IDXGISwapChain* swapchain) {
     DXGI_SWAP_CHAIN_DESC desc{};
     swapchain->GetDesc(&desc);
@@ -38,19 +83,16 @@ void LogSwapchainInfo(IDXGISwapChain* swapchain) {
             desc.BufferDesc.Width, desc.BufferDesc.Height,
             desc.BufferDesc.Format, desc.Windowed, desc.OutputWindow);
 
-    // Field log (BS1 v0.8.3, Quest 3 + VDXR, 3840x2160): windowed=0 - the
-    // game was in exclusive fullscreen, the lane the docs call untested and the
-    // known source of "the resolution never changes". That run then lost its
-    // present chain entirely after VR armed (presents=0/s while the engine kept
-    // building ~850 frames/s) and the headset held one black frame. This line
-    // is the earliest honest chance to say so, in the log, before the user has
-    // to guess.
+    // Informational only: exclusive fullscreen is the untested lane, and the
+    // third field log proved it is NOT the cause of the black headset (a
+    // windowed, near-square run behaves identically). Kept because the line
+    // costs nothing and the lane is still the less tested one.
     if (!desc.Windowed) {
         g_exclusiveFullscreen.store(true, std::memory_order_relaxed);
         BVR_LOG("!!! EXCLUSIVE FULLSCREEN lane (windowed=0): the mod's stereo path is "
                 "tested WINDOWED only. Switch to windowed (F10 resolution picker; "
                 "BioShock 1 reads the config only at startup, so restart after "
-                "changing it) if VR starts but the headset picture stays black");
+                "changing it)");
     }
 
     ID3D11Device* device = nullptr;
@@ -101,6 +143,10 @@ HRESULT WINAPI PresentDetour(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
             }
             device->Release();
         }
+        // Remember WHICH slot carries our detour: the keeper below compares its
+        // contents against it, and a differing value means another overlay
+        // patched Present behind our back.
+        g_presentSlot = reinterpret_cast<void**>(swapchain);
         // Present-drought watchdog (core): a live session plus zero presents,
         // foreground, is the "VR runs, headset is black" state - it has no
         // other witness in the log, because the engine keeps building frames
@@ -241,6 +287,56 @@ bool FindVTable(void** outPresent, void** outResizeBuffers) {
     return ok;
 }
 
+// ---- lane keeper thread ----------------------------------------------------
+//
+// Cheap by construction: one pointer read per 50 ms, and it only pays the
+// VirtualProtect + MinHook work when the slot contents changed. It never
+// touches the engine, never takes a lock the game can hold, and does nothing at
+// all on a normal run where no other overlay is loaded.
+DWORD WINAPI LaneKeeperMain(void*) {
+    void* const ours = reinterpret_cast<void*>(&PresentDetour);
+    for (;;) {
+        Sleep(50);
+        void** slot = g_presentSlot;
+        if (!slot) continue;
+        void* current = nullptr;
+        __try {
+            current = *slot;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            continue; // wrong slot layout / freed chain: try again next tick
+        }
+        if (current == ours || !current) continue;
+
+        // Someone patched Present in our slot. Name it, then put our detour
+        // back ON TOP of it so both run: whoever came last is chained, never
+        // bypassed.
+        void* const intruder = current;
+        if (g_takeovers.fetch_add(1, std::memory_order_relaxed) < 4) {
+            BVR_LOG("[present] the present lane was RE-ROUTED: the swapchain vtable slot now "
+                    "holds %p [%s], not this mod's detour. That is why the frame counter "
+                    "stops at one and the headset/F10 overlay freeze. Re-asserting the "
+                    "detour on top of it",
+                    intruder, module_of(intruder));
+        }
+        MINHOOK_DISABLE_QUEUE_UNUSED(); // no-op macro guard for older MinHook
+        MH_DisableHook(reinterpret_cast<void*>(slot));
+        if (MH_CreateHook(intruder, reinterpret_cast<void*>(&PresentDetour),
+                          reinterpret_cast<void**>(&g_origPresent)) != MH_OK ||
+            MH_EnableHook(intruder) != MH_OK) {
+            BVR_LOG("[present] re-assert FAILED (%p [%s]) - the mod cannot see presents while "
+                    "that overlay is loaded. Quit the 2K/CSER overlay (or the game's own "
+                    "overlay setting) and relaunch",
+                    intruder, module_of(intruder));
+        } else {
+            g_slotFixups.fetch_add(1, std::memory_order_relaxed);
+            BVR_LOG("[present] present lane RECLAIMED - presents resume flowing through the mod "
+                    "(%p [%s] is now chained under it)", intruder, module_of(intruder));
+        }
+    }
+}
+
+HANDLE g_keeperThread = nullptr;
+
 } // namespace
 
 bool install() {
@@ -261,6 +357,12 @@ bool install() {
     }
     BVR_LOG("D3D11 swapchain hooks installed (Present @ %p, ResizeBuffers @ %p)",
             present, resizeBuffers);
+    if (!g_keeperThread) {
+        g_keeperThread = CreateThread(nullptr, 0, &LaneKeeperMain, nullptr, 0, nullptr);
+        BVR_LOG("[present] lane keeper %s (watches the Present slot against foreign overlay "
+                "takeovers - the CSER/2K overlay is the known offender)",
+                g_keeperThread ? "started" : "FAILED to start");
+    }
     return true;
 }
 
@@ -270,6 +372,14 @@ uint32_t last_present_tid() {
 
 uint64_t present_count() {
     return g_presentCount.load(std::memory_order_relaxed);
+}
+
+unsigned present_lane_takeovers() {
+    return g_takeovers.load(std::memory_order_relaxed);
+}
+
+unsigned present_lane_fixups() {
+    return g_slotFixups.load(std::memory_order_relaxed);
 }
 
 bool exclusive_fullscreen_at_first_present() {
