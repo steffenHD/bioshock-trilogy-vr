@@ -27,7 +27,7 @@ HANDLE g_thread = nullptr;
 std::atomic<unsigned> g_droughts{0};
 std::atomic<unsigned> g_unwinds{0};
 std::atomic<unsigned> g_releases{0};
-std::atomic<uint64_t> g_lastDroughtMs{0};
+std::atomic<unsigned> g_lastDroughtMs{0};
 std::atomic<bool> g_recovered{false};
 std::atomic<bool> g_laneDead{true};
 
@@ -53,6 +53,14 @@ double seconds(uint64_t ms) { return static_cast<double>(ms) / 1000.0; }
 // the wrong counter.
 uint64_t frames() {
     return bvr::d3d11_hook::present_count() + bvr::d3d11_hook::present1_count();
+}
+
+// Longest episode so far. Only this thread writes it, so a plain compare-and-set
+// with a masked store is enough - no reinterpret_cast games on the atomic value.
+void note_episode(uint64_t episodeMs) {
+    if (episodeMs <= g_lastDroughtMs.load(std::memory_order_relaxed)) return;
+    if (episodeMs > 0xFFFFFFFFull) episodeMs = 0xFFFFFFFFull;
+    g_lastDroughtMs.store(static_cast<unsigned>(episodeMs), std::memory_order_relaxed);
 }
 
 DWORD WINAPI Main(void*) {
@@ -112,11 +120,7 @@ DWORD WINAPI Main(void*) {
                 g_recovered.store(true, std::memory_order_relaxed);
                 g_droughts.fetch_add(1, std::memory_order_relaxed);
                 const uint64_t episode = now - droughtStartMs;
-                unsigned prev = static_cast<unsigned>(g_lastDroughtMs.load(std::memory_order_relaxed));
-                while (episode > prev &&
-                       !g_lastDroughtMs.compare_exchange_weak(
-                           *reinterpret_cast<uint64_t*>(&prev),
-                           static_cast<uint64_t>(episode), std::memory_order_relaxed)) {}
+                note_episode(episode);
                 BVR_LOG("[guard] frames RESUMED (%llu total) after %0.1f s - drought cleared "
                         "at stage %u (%s)",
                         static_cast<unsigned long long>(recorded), seconds(episode), stage,
@@ -207,7 +211,7 @@ Status status() {
     s.droughts = g_droughts.load(std::memory_order_relaxed);
     s.unwinds = g_unwinds.load(std::memory_order_relaxed);
     s.releases = g_releases.load(std::memory_order_relaxed);
-    s.lastDroughtMs = static_cast<unsigned>(g_lastDroughtMs.load(std::memory_order_relaxed));
+    s.lastDroughtMs = g_lastDroughtMs.load(std::memory_order_relaxed);
     s.recovered = g_recovered.load(std::memory_order_relaxed);
     return s;
 }
