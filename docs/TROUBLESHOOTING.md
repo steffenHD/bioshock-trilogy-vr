@@ -16,7 +16,8 @@ address bar:
 
 `bioshockvr.log` is the current run; `bioshockvr.prev.log` is the run before it. When
 reporting an issue on GitHub, attach both. Crash dumps, when there are any, land in the
-`crash\` subfolder.
+`crash\` subfolder. If the headset went black, attach `pacetrace.log` from the same
+folder as well.
 
 The first lines to look for:
 
@@ -130,34 +131,42 @@ without stereo. Here the headset shows *nothing* (or one frozen, usually black f
 while the mod's log looks like a healthy VR startup: session running, first frame
 submitted, preset armed.
 
-Look for this line in `bioshockvr.log` - it repeats every second and is the whole
-diagnosis:
+Look for this in `bioshockvr.log` - it repeats every second and is the whole diagnosis:
 
 ```
-[reentry] mode=1T drain=850/s forced=850/s build=850/s ... presents=0/s
+[reentry] mode=1T drain=900/s forced=900/s build=900/s ... presents=0/s
 ```
 
 `presents=0/s` while `build` keeps counting means the engine is still rendering but never
 presents again, so the headset is fed nothing and keeps the last frame it got. Full
 write-up: **`docs/PRESENT_DROUGHT.md`**.
 
-What to do (v0.8.3 and every earlier build):
+**This is not necessarily the mod's fault, and it is not specific to exclusive
+fullscreen:** two field runs - one 4K exclusive, one windowed at 2112x2304 - behave
+identically, and in the windowed run `pacetrace.log` shows the present chain dying *two
+seconds before* the VR preset armed anything. Do the attribution test first; it costs one
+launch:
 
-1. **Leave exclusive fullscreen.** The reported runs were 4K exclusive fullscreen
-   (`windowed=0` on the `first Present:` line). Run **windowed** at a **near-square**
-   resolution - see the resolution section below, including the restart requirement for
-   BioShock 1.
-2. **Clear stale settings** - close the game, delete `vrpreset.ini`, `hands.ini`,
-   `weapons.ini` and `command.txt` from `%LOCALAPPDATA%\BioshockVR\`, relaunch, then
-   press **VR PRESET 1** in F10.
-3. **Re-select the OpenXR runtime once** (Virtual Desktop: Streaming > OpenXR runtime,
-   switch away from VDXR and back), relaunch.
+1. **Launch flat once.** F10 > untick **"Auto-start VR at launch"** (or set `autoVr=0` in
+   `%LOCALAPPDATA%\BioshockVR\vrpreset.ini` with the game closed), start the game and sit
+   in the menu for ~15 s.
+   - Lane dead flat too -> the game/install is not presenting; the mod is a passenger.
+     Suspects, in order: the 2K overlay (`CSERHelper.dll` - it appears in the log
+     displacing the mod's exception filter, i.e. it injects and hooks rendering), the
+     game's own renderer settings, a partial install (verify files in Steam).
+   - Lane alive flat, dies only once VR arms -> the armed VR path starves it; the
+     `[guard]` stage log then says which step restores it.
+2. **Leave exclusive fullscreen anyway** (windowed, near-square resolution - see the
+   section below, including the restart requirement for BioShock 1). It is the untested
+   lane, even though it is not this bug.
+3. **Clear stale settings** - close the game, delete `vrpreset.ini`, `hands.ini`,
+   `weapons.ini` and `command.txt` from `%LOCALAPPDATA%\BioshockVR\`, relaunch, then press
+   **VR PRESET 1** in F10.
 
-From the `fix/bs1-present-drought-black-screen` branch on, the mod no longer leaves you
-staring at a black headset silently: it prints
-`!!! EXCLUSIVE FULLSCREEN lane (windowed=0)` at the first Present and a `[guard]` block
-that names the drought, then falls back to the mono quad and finally to flat, reporting
-which step restored the picture.
+From the `fix/bs1-present-drought-black-screen` branch on, the mod names this state itself:
+it prints `[guard] PRESENT LANE DID NOT START` (or declares the drought after 15 s), then
+unwinds the VR arm at 25 s and releases VR at 40 s, reporting which step restored the
+picture.
 
 ## SteamVR / Steam Link: supported through the bundled shim
 
@@ -263,7 +272,8 @@ If that ever misbehaves on your setup, there are two switches - they are the sam
   game's data folder (table at the top) and set `autoVr=0`. Add the line if it is missing.
 
 With it off, the game starts flat and **VR PRESET 1** / **APPLY PRESET** in the F10
-overlay arms everything exactly as before.
+overlay arms everything exactly as before. This is also the switch that makes the
+attribution test in the black-headset section above possible.
 
 ## Still flat? Clear the mod's settings
 
@@ -276,7 +286,7 @@ working configuration.
 ## None of that worked
 
 Open an issue at https://github.com/mohamad-balouza/bioshock-vr/issues and attach
-`bioshockvr.log` **and** `bioshockvr.prev.log`, plus a note on your headset, streaming
-app (Virtual Desktop / Link / Steam Link) and the runtime selected in it. If the run
-went black in the headset, attach `pacetrace.log` too - the `[guard]` lines and the
-`presents/s 0` trace are what make that case diagnosable.
+`bioshockvr.log`, `bioshockvr.prev.log` and (if the headset went black) `pacetrace.log`,
+plus a note on your headset, streaming app (Virtual Desktop / Link / Steam Link) and the
+runtime selected in it. The `[guard]` lines and the `presents/s` column are what make that
+case diagnosable at all.
