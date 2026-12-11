@@ -191,6 +191,28 @@ bool get_edge_snapshot(EdgeViewSnapshot& out);
 //                     telemetry, and the per-phase present-path timings
 void handle_pace_command(const char* args);
 
+// --- Delayed VR start --------------------------------------------------------
+// "vrstart ..." seam (game thread). The XR SESSION (not the instance - runtime
+// discovery stays exactly where session 27 put it, after the swapchain hooks)
+// is not created until the delay has elapsed from the game's first Present.
+// Motivation: the engine's first seconds are its most fragile - shader warmup,
+// the startup movie, the first level load - and a VR session that comes up
+// inside them owns the window's Present cadence for the whole of it. Deferring
+// keeps that stretch flat and brings VR up on an already-running game.
+//
+// ONLY the first bring-up of a process is delayed. Once a session has existed,
+// the gate is spent for good: a headset reconnect or a VR off/on in the overlay
+// must not cost another full delay.
+//   <seconds>    set the delay (0..3600; 0 = start immediately)
+//   off          same as 0
+//   arm          re-arm a spent gate (the next bring-up waits again)
+//   status       current delay, state of the gate, remaining time
+void set_vr_start_delay(int seconds);
+int vr_start_delay_seconds();
+bool vr_start_pending();
+unsigned vr_start_remaining_seconds();
+void handle_start_command(const char* args);
+
 // --- Session 34: present-detour stage marker ---------------------------------
 // The pace trace can only name a stall inside code it wraps. The BS2 stereo
 // hang turned out to sit OUTSIDE all of it - our phases had exited and the
