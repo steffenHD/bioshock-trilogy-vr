@@ -32,12 +32,11 @@ std::atomic<bool> g_recovered{false};
 std::atomic<bool> g_laneDead{true};
 
 const char* kRemedy =
-    "the engine's present lane never started, so nothing in the mod can be blamed "
-    "for it: launch the game FLAT once (F10 > untick 'Auto-start VR at launch', or "
-    "set autoVr=0 in vrpreset.ini) and watch the same `presents` counter. If it also "
-    "stays at zero, the game itself is not presenting on this install - check the 2K "
-    "overlay (CSERHelper.dll, which this log shows displacing the exception filter) "
-    "and the game's own renderer settings";
+    "a game that is still visible and playable on the desktop while this counter "
+    "reads zero is presenting on a path the mod is not on - the [present] lines name "
+    "whatever re-routed it (the 2K/CSER overlay is the known one). If the desktop is "
+    "frozen too, launch the game FLAT once (F10 > untick 'Auto-start VR at launch', or "
+    "autoVr=0 in vrpreset.ini) and check whether presents stay at zero there as well";
 
 bool foreground() {
     HWND hwnd = static_cast<HWND>(g_hwnd.load(std::memory_order_relaxed));
@@ -64,7 +63,7 @@ DWORD WINAPI Main(void*) {
         const uint64_t presents = bvr::d3d11_hook::present_count();
 
         // ---- the lane check: did the present chain EVER get going? ---------
-        // This is the line the two field logs were missing. It is deliberately
+        // This is the line the field logs were missing. It is deliberately
         // before any session/arming gate: the engine decides this on its own.
         if (!laneChecked && g_firstPresentMs.load(std::memory_order_relaxed) != 0 &&
             now - g_firstPresentMs.load(std::memory_order_relaxed) >= kLaneCheckMs) {
@@ -72,15 +71,20 @@ DWORD WINAPI Main(void*) {
             const bool dead = presents <= 1;
             g_laneDead.store(dead, std::memory_order_relaxed);
             if (dead) {
+                // A game that keeps being playable on the desktop while this
+                // counter reads zero is NOT a stopped engine - the presents are
+                // happening on a path this detour is no longer on. The lane
+                // keeper in d3d11_hook.cpp says which, with a module name.
+                const unsigned reroutes = bvr::d3d11_hook::present_lane_takeovers();
                 BVR_LOG("[guard] PRESENT LANE DID NOT START: the game has presented %llu "
                         "frame(s) total, %0.1f s after its first Present (foreground=%d, "
-                        "windowed=%d, session=%s). Everything the mod does downstream "
-                        "(stereo doubling, eye capture, the headset quad) reads from this "
-                        "lane, so the headset can only show that one frame. Remedy: %s",
-                        static_cast<unsigned long long>(presents), seconds(now - lastOkMs),
+                        "windowed=%d, session=%s, lane-reroutes=%u). Everything the mod "
+                        "does downstream (stereo doubling, eye capture, the headset quad, "
+                        "the F10 overlay) reads from this lane. Remedy: %s",
+                        static_cast<unsigned long long>(presents), seconds(kLaneCheckMs),
                         foreground() ? 1 : 0, g_windowed.load(std::memory_order_relaxed) ? 1 : 0,
                         bvr::vr::session_live() ? bvr::vr::session_state_name() : "none",
-                        kRemedy);
+                        reroutes, kRemedy);
             } else {
                 BVR_LOG("[guard] present lane healthy: %llu presents in the first %0.1f s",
                         static_cast<unsigned long long>(presents), seconds(kLaneCheckMs));
@@ -136,12 +140,13 @@ DWORD WINAPI Main(void*) {
             g_recovered.store(false, std::memory_order_relaxed);
             BVR_LOG("[guard] PRESENT DROUGHT: a live VR session has received no game frame "
                     "for %0.1f s while the process is foreground (state '%s', windowed=%d, "
-                    "lane-dead=%d). The headset is holding one stale frame - this is the "
-                    "'VR starts but the picture is black' state. Escalating: unwind the VR "
-                    "arm at %0.0f s, release VR at %0.0f s",
+                    "lane-dead=%d, lane-reroutes=%u). The headset is holding one stale "
+                    "frame - this is the 'VR starts but the picture is black' state. "
+                    "Escalating: unwind the VR arm at %0.0f s, release VR at %0.0f s",
                     seconds(gap), bvr::vr::session_state_name(),
                     g_windowed.load(std::memory_order_relaxed) ? 1 : 0,
-                    g_laneDead.load(std::memory_order_relaxed) ? 1 : 0, seconds(kUnwindMs),
+                    g_laneDead.load(std::memory_order_relaxed) ? 1 : 0,
+                    bvr::d3d11_hook::present_lane_takeovers(), seconds(kUnwindMs),
                     seconds(kReleaseMs));
         } else if (stage == 1 && gap >= kUnwindMs) {
             stage = 2;

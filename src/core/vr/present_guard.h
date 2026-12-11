@@ -21,13 +21,21 @@
 //   stall guard), so stereo never engages and the headset holds the one frame
 //   it was given - the pre-load black screen.
 //
+// Log 3 (autoVr=0, VR never armed, same 2112x2304 windowed) reproduces it with
+// the mod practically inert, and the game is playable on the desktop while this
+// counter stays at zero. That is not "the engine stopped presenting": it is our
+// detour no longer being on the game's present path at all - which
+// `d3d11_hook.cpp`'s lane keeper now detects, names and repairs (see the
+// "foreign overlay took the present lane" note there).
+//
 // The mod therefore must not claim this failure, but it MUST name it, because
 // `presents=0` is a single counter that nothing in the tree was watching.
 //
 // Stages (all patience-gated and foreground-gated; a loading screen legitimately
 // freezes presents, the BS1 soak notes measured >4 s):
 //   * LANE CHECK (first Present + 8 s): if the game has presented at most once,
-//     say so ONCE, with the flat A/B that attributes it. Log-only.
+//     say so ONCE, naming the case ("re-routed lane" vs "engine never presented")
+//     and the flat A/B that attributes it. Log-only.
 //   * 15 s of zero presents with a live session: declare the drought.
 //   * 25 s: unwind the VR arm (`vrstereo off` + camera mode off). Log 2 proved
 //     that dropping the camera mode alone changes nothing, so the unwind now
