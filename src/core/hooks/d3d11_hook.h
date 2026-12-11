@@ -5,28 +5,33 @@
 namespace bvr::d3d11_hook {
 
 // Discovers the game's IDXGISwapChain vtable via a throwaway device/swapchain
-// (kiero technique) and hooks Present + ResizeBuffers with MinHook. The game's
-// own swapchain shares the vtable, so the hooks fire on its frames.
+// (kiero technique) and hooks it with MinHook. The game's own swapchain shares
+// the vtable, so the hooks fire on its frames.
 //
-// If the game is running its D3D9 renderer instead, Present simply never
-// fires — the log will show "installed" but no "first Present" line.
+// BOTH present entry points are hooked, on purpose. `Present` (slot 8) and
+// `IDXGISwapChain1::Present1` (slot 22) are separate functions on the same
+// object, and a title or an overlay that wraps the game's swapchain can present
+// exclusively through Present1 - which a Present-only hook never sees. That was
+// the fourth field log's shape: one frame, then a permanently flat counter,
+// while the game kept running fine on the desktop.
+//
+// If the game is running its D3D9 renderer instead, neither detour fires — the
+// log will show "installed" but no "first Present" line.
 bool install();
 
-// Lifetime Present count (telemetry: presents-per-frame-root ratios etc.).
-//
-// READ THIS BEFORE TRUSTING A ZERO: a third-party overlay that installs its own
-// swapchain hook can route presents around this detour, and then this counter
-// stays flat while the game keeps rendering perfectly on the desktop. That is
-// exactly the field case the lane keeper exists for - it detects the re-route,
-// re-asserts this detour on top of the intruder (chaining it, not bypassing it)
-// and logs the module that did it. `present_lane_takeovers()` is the count.
-uint64_t present_count();
+// Lifetime frame counts, per entry point. READ THIS BEFORE TRUSTING A ZERO:
+// a count can be zero simply because the game presents through the OTHER lane,
+// or because a third-party overlay chained itself in. The lane keeper exists for
+// the second case (it detects, repairs and names the offender); the install line
+// reports both entry points, so the two cases are distinguishable by inspection.
+uint64_t present_count();   // frames recorded through IDXGISwapChain::Present
+uint64_t present1_count();  // frames recorded through IDXGISwapChain1::Present1
 
-// Thread id observed on the most recent Present (telemetry: single- vs
+// Thread id observed on the most recent recorded frame (telemetry: single- vs
 // multi-threaded render attribution - session 26, BS2 substrate work).
 uint32_t last_present_tid();
 
-// How many times a foreign overlay re-routed the present lane and the keeper
+// How many times a foreign module re-routed either present slot and the keeper
 // noticed. Non-zero means presents were being taken away from the mod; every
 // occurrence is logged with the offending module's name.
 unsigned present_lane_takeovers();
@@ -36,10 +41,10 @@ unsigned present_lane_takeovers();
 // lane loss and is logged as such.
 unsigned present_lane_fixups();
 
-// The swapchain's DXGI_SWAP_CHAIN_DESC.Windowed at the FIRST Present, inverted:
-// true means the game presented an exclusive-fullscreen chain. Informational
-// only - the third field log proved exclusive fullscreen is NOT the cause of the
-// black headset (a windowed, near-square run behaves identically).
+// The swapchain's DXGI_SWAP_CHAIN_DESC.Windowed at the first recorded frame,
+// inverted: true means an exclusive-fullscreen chain. Informational only - the
+// field logs proved exclusive fullscreen is NOT the cause of the black headset
+// (a windowed, near-square run behaves identically).
 bool exclusive_fullscreen_at_first_present();
 
 } // namespace bvr::d3d11_hook
