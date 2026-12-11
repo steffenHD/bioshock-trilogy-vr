@@ -9,6 +9,7 @@
 #include "core/util/diag.h"
 #include "core/util/log.h"
 #include "core/vr/openxr_runtime.h"
+#include "core/vr/vr_start_gate.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -117,7 +118,19 @@ HRESULT WINAPI PresentDetour(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
         }
     }
     vr::set_present_stage("vrBegin");
-    vr::on_present_begin(swapchain); // xrWaitFrame paces the game while a session runs
+    // DELAYED VR START (core/vr/vr_start_gate.h). The XR SESSION - not runtime
+    // discovery, which init_instance() already did before the hooks went in - is
+    // held back for a configurable time after this first Present, so the
+    // engine's most fragile seconds (shader warmup, startup movie, first load)
+    // stay flat and are never paced by a headset refresh.
+    //
+    // The gate sits on the module's ENTRY POINT rather than inside it: one
+    // branch then skips the entire VR half of this detour - bring-up, wait,
+    // locate, submit - and on_present_end below already has a first-class "no
+    // frame open this present" path (the flat path it takes with no session),
+    // so the window, the mirror and the HUD composite keep working untouched.
+    if (vr::start_gate_should_run())
+        vr::on_present_begin(swapchain); // xrWaitFrame paces the game while a session runs
     vr::set_present_stage("overlay");
     if (!diag::skip("overlay")) overlay::on_present(swapchain);
     vr::set_present_stage("vrEnd");
