@@ -126,47 +126,45 @@ section below) and **windowed** rather than exclusive fullscreen.
 
 ## In VR the headset is **black** and **F10 does nothing**
 
-**Not the same as the flat screen above.** Here the game may well be **running fine on your
-monitor** (mine was fully playable) while the headset shows one frozen, usually black,
-image and the F10 overlay never appears.
+**Not the same as the flat screen above.** Here the game may keep running (and stay
+playable on the monitor) while the headset shows one frozen, usually black, image and the
+F10 overlay never appears again.
 
-That combination - game playable on the desktop, headset frozen, F10 dead - is almost
-always **another program stealing the game's Present call**, not a broken mod and not a
-broken engine. The meaning: the mod is no longer told that frames happen, so it cannot
-copy one into the headset (black) and cannot draw its own overlay (dead F10).
+That is a failure of the game's **present** path: the mod copies the finished frame into
+the headset and draws its own overlay from inside that path, so when the path stops, both
+stop - and the headset keeps the last frame it got, which is the pre-load black screen.
 
-The 2K/CSER overlay is the known offender in BioShock 1, and the log names it. Every run
-with this symptom prints, at the exact millisecond of the first frame:
+Full write-up - including the five explanations that turned out to be **wrong** and the one
+measurement that decides the next step: **`docs/PRESENT_DROUGHT.md`**.
 
-```
-crash: our exception filter had been displaced by ... [CSERHelper.dll+0x12571]
-```
+Three experiments, one launch each, cheapest first:
 
-Full write-up, including why both earlier explanations were wrong:
-**`docs/PRESENT_DROUGHT.md`**.
-
-What to do, cheapest first:
-
-1. **Turn the in-game 2K overlay off and relaunch.** Settings > the overlay option in the
-   game itself. No new mod build needed to test this.
-2. **Close every other Present-hooking tool for one launch:** RTSS / MSI Afterburner,
-   GeForce Experience / ShadowPlay, Discord, OBS game capture, ReShade, Special K, Xbox
-   Game Bar. Then check whether the counter counts up again:
+1. **Launch flat once** and check whether frames are presented without VR at all.
+   F10 > untick **"Auto-start VR at launch"** (or set `autoVr=0` in
+   `%LOCALAPPDATA%\BioshockVR\vrpreset.ini` with the game closed), start the game, wait
+   ~20 s, then:
    ```powershell
    Get-Content "$env:LOCALAPPDATA\BioshockVR\pacetrace.log" -Tail 5
    ```
-   `presents/s` in the tens instead of `0` means one of them was it.
-3. **Exclusive fullscreen is not the cause** of this one (a windowed 2112x2304 run behaves
-   identically), but windowed + near-square is still the tested lane - see the section
-   below.
-4. **Clear stale settings once:** close the game, delete `vrpreset.ini`, `hands.ini`,
-   `weapons.ini` and `command.txt` from `%LOCALAPPDATA%\BioshockVR\`, relaunch.
+   Tens of `presents/s` -> flat is fine, and the failure is specific to the VR-armed run.
+   Still `0` -> the game does not present even without VR, and the mod is a passenger.
+2. **Turn the 2K overlay off** (its in-game setting) and close other Present-hooking tools
+   for one launch: RTSS / MSI Afterburner, GeForce Experience / ShadowPlay, Discord, OBS
+   game capture, ReShade, Special K, Xbox Game Bar. Each of them hooks `Present` the same
+   way this mod does.
+3. **Run windowed** at a near-square resolution (see the section below). Not because it is
+   known to cause this - it is not - but because exclusive fullscreen is the less tested
+   lane and costs one launch to exclude.
 
-From the `fix/bs1-present-drought-black-screen` branch on, the mod detects this itself: it
-prints `[present] the present lane was RE-ROUTED ... [<module>.dll]` with the offending
-module's name, re-asserts its hook on top of it (chaining it, not bypassing it), and logs
-`present lane RECLAIMED` when presents flow again. If it cannot recover the lane, it says
-so once in plain words instead of leaving you with a black headset.
+From the `fix/bs1-present-drought-black-screen` branch on, the mod names the state itself:
+`[guard] PRESENT LANE DID NOT START` eight seconds after the first frame, with the counters
+per lane, or `PRESENT DROUGHT` after 15 s; then it unwinds the VR arm at 25 s and releases
+VR at 40 s, reporting which step restored the picture.
+
+**If you are filing an issue about this, the single most useful line is `[present] probe`**
+from that same branch. It prints DXGI's own present count (which counts below every hook)
+next to the mod's counters and the draw census every two seconds, and it separates
+"presents happen but the mod does not see them" from "the process is not presenting at all".
 
 ## SteamVR / Steam Link: supported through the bundled shim
 
@@ -288,5 +286,6 @@ working configuration.
 Open an issue at https://github.com/mohamad-balouza/bioshock-vr/issues and attach
 `bioshockvr.log`, `bioshockvr.prev.log` and (if the headset went black) `pacetrace.log`,
 plus a note on your headset, streaming app (Virtual Desktop / Link / Steam Link) and the
-runtime selected in it. The `[present]` / `[guard]` lines and the `presents/s` column are
-what make that case diagnosable at all.
+runtime selected in it. For the black-headset case, `[present] probe` and the `[guard]`
+lines are what make it diagnosable at all - without them the report is one number that
+four different problems can produce.
