@@ -19,4 +19,11 @@ uint64_t present_count();
 // multi-threaded render attribution - session 26, BS2 substrate work).
 uint32_t last_present_tid();
 
+// The swapchain's DXGI_SWAP_CHAIN_DESC.Windowed at the FIRST Present, inverted:
+// true means the game presented an exclusive-fullscreen chain. Recorded because
+// it is one of the two facts in the field's black-headset log (the other is a
+// present chain that stops dead after VR arms), and the docs name exclusive
+// fullscreen as the untested lane. Informational only - nothing gates on it.
+bool exclusive_fullscreen_at_first_present();
+
 } // namespace bvr::d3d11_hook
