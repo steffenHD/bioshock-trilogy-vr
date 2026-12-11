@@ -37,6 +37,16 @@
 # A launcher that cannot report its own failure is the bug this file keeps
 # re-learning.
 #
+# THE WIN32 HELPER'S TYPE NAME IS VERSIONED ON PURPOSE (BvrSimWinX2, not
+# BvrXrSimWin). Add-Type cannot redefine an existing type, and with
+# $ErrorActionPreference='Stop' its TYPE_ALREADY_EXISTS error ends the script
+# outright - which is how the first version of this fix failed: a second run in
+# the same PowerShell session died before launching anything. Guarding with a
+# PSTypeName test alone would be WORSE than the crash, because the session would
+# silently keep using the OLD class (no ForceForeground) and the script would
+# then report a raise it never performed. A new suffix per revision keeps a
+# stale cached definition from ever shadowing the current one.
+#
 # Usage:
 #   $g = .\tools\xrsim-launch.ps1 -Game bs1
 #   .\tools\xrsim-launch.ps1 -Game bs1 -AllowStale -WaitSeconds 120
@@ -107,10 +117,12 @@ if (-not $NoInstall) {
 $manifest = Join-Path $Dir "bvr_xrsim32.json"
 if (-not (Test-Path $manifest)) { throw "no manifest at $manifest - run xrsim-install.ps1." }
 
-Add-Type -ErrorAction SilentlyContinue @'
+# --- the Win32 helper (see the header on why the name is versioned) ----------
+if (-not ([System.Management.Automation.PSTypeName]'BvrSimWinX2').Type) {
+    Add-Type -ErrorAction Stop @'
 using System;
 using System.Runtime.InteropServices;
-public static class BvrXrSimWin {
+public static class BvrSimWinX2 {
   [DllImport("user32.dll")] public static extern IntPtr FindWindow(string cls, string title);
   [DllImport("user32.dll")] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
   [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
@@ -146,6 +158,7 @@ public static class BvrXrSimWin {
   public static bool IsForeground(IntPtr hwnd) { return hwnd != IntPtr.Zero && GetForegroundWindow() == hwnd; }
 }
 '@
+}
 
 # --- launch ------------------------------------------------------------------
 $logBefore = if (Test-Path $modLog) { (Get-Item $modLog).LastWriteTimeUtc } else { [datetime]::MinValue }
@@ -187,7 +200,7 @@ for ($i = 0; $i -lt 40; $i++) {
 if ($gameHwnd -eq [IntPtr]::Zero) {
     throw "the game never created a window - it may have failed to start. Check the log: $modLog"
 }
-$ok = [BvrXrSimWin]::ForceForeground($gameHwnd)
+$ok = [BvrSimWinX2]::ForceForeground($gameHwnd)
 if ($ok) {
     Write-Host "game window is FOREGROUND - it will keep presenting (this is what makes VR run)"
 } else {
@@ -219,23 +232,23 @@ $runtimeName = $null
 $sessionUp   = $false
 $lostForeground = $false
 for ($i = 0; $i -lt $WaitSeconds; $i++) {
-    $dlg = if ($Game -ne "bsi") { [BvrXrSimWin]::FindWindow("#32770", "Message") }
+    $dlg = if ($Game -ne "bsi") { [BvrSimWinX2]::FindWindow("#32770", "Message") }
            else { [IntPtr]::Zero }
     if ($dlg -ne [IntPtr]::Zero) {
-        $no = [BvrXrSimWin]::FindWindowEx($dlg, [IntPtr]::Zero, "Button", "&No")
+        $no = [BvrSimWinX2]::FindWindowEx($dlg, [IntPtr]::Zero, "Button", "&No")
         if ($no -ne [IntPtr]::Zero) {
-            [BvrXrSimWin]::SendMessage($no, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+            [BvrSimWinX2]::SendMessage($no, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
             Write-Host "dismissed the revert-Options dialog with No"
         }
     }
     # Keep the window on top for the whole wait: losing it is how this loop's
     # own premise ("the mod will present") quietly becomes false.
-    if (-not [BvrXrSimWin]::IsForeground($gameHwnd)) {
+    if (-not [BvrSimWinX2]::IsForeground($gameHwnd)) {
         if (-not $lostForeground) {
             $lostForeground = $true
             Write-Host "the game window lost the foreground - re-raising it (a hidden window stops presenting)"
         }
-        [BvrXrSimWin]::ForceForeground($gameHwnd) | Out-Null
+        [BvrSimWinX2]::ForceForeground($gameHwnd) | Out-Null
     }
     if (Test-Path $modLog) {
         $lines = Get-Content $modLog -ErrorAction SilentlyContinue
