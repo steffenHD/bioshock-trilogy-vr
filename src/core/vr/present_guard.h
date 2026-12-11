@@ -20,6 +20,12 @@
 // and it says which of the three actually restored presents.
 // Every step is a public, fail-soft core call - nothing here can be worse than
 // the black screen it is reacting to.
+//
+// Modeled on BS2's sidestep lane (docs/bioshock2/FREEZE_HANDOFF.md): when a
+// predicted wedge state is detected, drop the doubling, recover, and re-arm only
+// once the pipeline is provably moving again. The difference here is that the
+// detection signal is the one the field log actually shows (presents flat while
+// the game thread is alive), not a stack signature.
 
 namespace bvr::vr::guard {
 
