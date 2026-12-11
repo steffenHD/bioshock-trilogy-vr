@@ -13,6 +13,12 @@
 # every later result is measured against the wrong runtime while the transcript
 # claims otherwise. This throws instead.
 #
+# BVR_VR_START_DELAY=0: the mod holds the XR session back for two minutes by
+# default (core/vr/vr_start_gate.h - a shipped feature for real play). A harness
+# must not sit through it, so this launcher disables the delay explicitly. That
+# keeps the shipped default testable AS a default: nothing here changes the mod,
+# it just says what it wants.
+#
 # Usage:
 #   $g = .\tools\xrsim-launch.ps1 -Game bs1
 #   .\tools\xrsim-launch.ps1 -Game bs1 -AllowStale -WaitSeconds 120
@@ -87,10 +93,13 @@ $logBefore = if (Test-Path $modLog) { (Get-Item $modLog).LastWriteTimeUtc } else
 
 $savedRuntime = $env:XR_RUNTIME_JSON
 $savedDir     = $env:BVR_XRSIM_DIR
+$savedDelay   = $env:BVR_VR_START_DELAY
 try {
     $env:XR_RUNTIME_JSON = $manifest
     $env:BVR_XRSIM_DIR   = $Dir
-    Write-Host "launching $exeName directly with XR_RUNTIME_JSON -> the simulator"
+    # Sim runs want VR up front - never the shipped two-minute start delay.
+    $env:BVR_VR_START_DELAY = "0"
+    Write-Host "launching $exeName directly with XR_RUNTIME_JSON -> the simulator (VR start delay 0)"
     # -ArgumentList rejects an empty collection, so only pass it when there is
     # something to pass.
     $p = if ($ExtraArgs -and $ExtraArgs.Count -gt 0) {
@@ -102,6 +111,7 @@ try {
     # Restore immediately, so nothing else this shell runs inherits the sim.
     $env:XR_RUNTIME_JSON = $savedRuntime
     $env:BVR_XRSIM_DIR   = $savedDir
+    $env:BVR_VR_START_DELAY = $savedDelay
 }
 
 Start-Sleep -Seconds 5
