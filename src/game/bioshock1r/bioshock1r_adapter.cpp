@@ -10,6 +10,7 @@
 #include "game/bioshock1r/patterns.h"
 #include "game/bioshock1r/scenedraw.h"
 
+#include <cstdio>
 #include <cstring>
 
 namespace bvr::b1r {
@@ -40,18 +41,22 @@ void Bioshock1RAdapter::setFov(float hfovDeg) {
 
 bool Bioshock1RAdapter::handleCommand(const char* cmd, const char* args) {
     if (!cmd) return false;
-    // The re-entry / VR-stereo vocabulary. `vrstereo on|off` is the one-toggle
-    // this adapter's own preset flow uses and the one the core's present-drought
-    // recovery needs, so it has to be reachable from the seam - not only from
-    // the camera hook that happens to poll commands during normal gameplay.
+    // The re-entry / VR-stereo vocabulary. `vrstereo on|off` is what this
+    // adapter's own preset flow uses AND what the core's present-drought recovery
+    // needs, so it must be reachable from the seam - not only from the camera
+    // hook that happens to poll commands during normal gameplay. Without this,
+    // core logged "unknown command: vrstereo" and the recovery silently did
+    // nothing while believing it had acted.
     if (std::strcmp(cmd, "reentry") == 0) {
-        scenedraw::handle_command(args);
+        scenedraw::handle_command(args ? args : "");
         return true;
     }
     if (std::strcmp(cmd, "vrstereo") == 0) {
-        // scenedraw owns the compound (1t + camera mode + doubling); passing the
-        // verb through keeps one implementation instead of two that can drift.
-        scenedraw::handle_command((std::string("vrstereo ") + (args ? args : "")).c_str());
+        // scenedraw owns the compound (1t + camera mode + doubling). Rebuild the
+        // verb so there is ONE implementation rather than two that can drift.
+        char line[64];
+        _snprintf_s(line, sizeof line, _TRUNCATE, "vrstereo %s", args ? args : "");
+        scenedraw::handle_command(line);
         return true;
     }
     if (std::strcmp(cmd, "vrfgnode") == 0) {
