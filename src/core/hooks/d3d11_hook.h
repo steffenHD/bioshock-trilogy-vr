@@ -18,8 +18,8 @@ bool install();
 // swapchain hook can route presents around this detour, and then this counter
 // stays flat while the game keeps rendering perfectly on the desktop. That is
 // exactly the field case the lane keeper exists for - it detects the re-route,
-// re-asserts this detour on top of the intruder, and logs the module that did
-// it. `present_lane_takeovers()` is the count of those repairs.
+// re-asserts this detour on top of the intruder (chaining it, not bypassing it)
+// and logs the module that did it. `present_lane_takeovers()` is the count.
 uint64_t present_count();
 
 // Thread id observed on the most recent Present (telemetry: single- vs
@@ -27,17 +27,19 @@ uint64_t present_count();
 uint32_t last_present_tid();
 
 // How many times a foreign overlay re-routed the present lane and the keeper
-// re-asserted this detour on top of it. Non-zero means the game's presents were
-// being taken away from the mod; every occurrence is logged with the offending
-// module's name.
+// noticed. Non-zero means presents were being taken away from the mod; every
+// occurrence is logged with the offending module's name.
 unsigned present_lane_takeovers();
 
+// How many of those re-routes were successfully undone (detour re-asserted on
+// top of the intruder). A takeover without a matching fixup is an unrecoverable
+// lane loss and is logged as such.
+unsigned present_lane_fixups();
+
 // The swapchain's DXGI_SWAP_CHAIN_DESC.Windowed at the FIRST Present, inverted:
-// true means the game presented an exclusive-fullscreen chain. Recorded because
-// it is one of the two facts in the field's black-headset log; the docs name
-// exclusive fullscreen as the untested lane. Informational only - nothing gates
-// on it, and the third field log proved it is not the cause of the black
-// headset.
+// true means the game presented an exclusive-fullscreen chain. Informational
+// only - the third field log proved exclusive fullscreen is NOT the cause of the
+// black headset (a windowed, near-square run behaves identically).
 bool exclusive_fullscreen_at_first_present();
 
 } // namespace bvr::d3d11_hook
