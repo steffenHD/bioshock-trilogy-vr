@@ -7,6 +7,7 @@
 #include "core/ui/overlay.h"
 #include "core/util/log.h"
 #include "core/vr/openxr_runtime.h"
+#include "core/vr/vr_start_gate.h"
 #include "game/igame_adapter.h"
 
 #include <windows.h>
@@ -285,6 +286,11 @@ bool core_command(const char* cmd, const char* args) {
         bvr::input::handle_command(args); // logs its own echoes
     } else if (strcmp(cmd, "vrpace") == 0) {
         bvr::vr::handle_pace_command(args);
+    } else if (strcmp(cmd, "vrstart") == 0) {
+        // Delayed VR start (core/vr/vr_start_gate.h): <seconds> | off | arm |
+        // bare for status. The one seam in the vocabulary that changes when VR
+        // comes up rather than what it does.
+        bvr::vr::handle_start_command(args);
     } else if (strcmp(cmd, "vrmirror") == 0) {
         bvr::vr::handle_mirror_command(args);
     } else if (strcmp(cmd, "vrcine") == 0) {
