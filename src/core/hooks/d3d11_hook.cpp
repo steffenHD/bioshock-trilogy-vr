@@ -24,85 +24,150 @@ namespace {
 using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
 using Present1Fn = HRESULT(WINAPI*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 using ResizeBuffersFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using GetDescFn = HRESULT(WINAPI*)(IDXGISwapChain*, DXGI_SWAP_CHAIN_DESC*);
 using GetLastPresentCountFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT*);
 
 PresentFn g_origPresent = nullptr;
 Present1Fn g_origPresent1 = nullptr;
 ResizeBuffersFn g_origResizeBuffers = nullptr;
+GetDescFn g_origGetDesc = nullptr;
 std::atomic<bool> g_loggedFirstPresent{false};
 std::atomic<uint64_t> g_presentCount{0};
 std::atomic<uint64_t> g_present1Count{0};
 std::atomic<uint32_t> g_lastPresentTid{0};
 std::atomic<bool> g_exclusiveFullscreen{false};
 
-// ---- WHERE THE PRESENTS ACTUALLY GO (the fifth field log answered it) --------
-//
-// Six logs, six explanations. The last one was measured, not guessed:
+// ---- WHERE THE PRESENTS ACTUALLY GO (the sixth field log answered it) -------
 //
 //   [present] probe: DXGI GetLastPresentCount=22081 (+1772 since last probe)
 //                    | this mod recorded Present=1 Present1=0 | draws so far=8808547
 //
-// ~890 presents per second, 4.5M draws per second, and this module's two detours
-// recorded ONE frame between them. The swapchain's `Present` slot still held the detour
-// (lane-reroutes=0), `Present1` was hooked, and neither fired. So the engine is not
-// calling Present through the vtable of this object any more.
+// ~890 presents per second, millions of draws per second, and this module's two present
+// detours recorded ONE frame between them - while the swapchain's Present slot still held
+// the detour (lane-reroutes=0) and Present1 was hooked as well. So the engine is not
+// calling Present through THIS object's vtable any more.
 //
-// What DOES do that, and is present in every one of these logs at the first frame, is
-// `CSERHelper.dll` - the 2K/CSER overlay:
-//
+// Every one of these logs also prints, at the first frame:
 //   crash: our exception filter had been displaced by CSERHelper.dll+0x12571
+// CSERHelper.dll (the 2K/CSER overlay) patches process-wide state. The reading consistent
+// with all of the above is that it WRAPS the game's swapchain: the engine calls Present on
+// a proxy object whose vtable routes to the overlay and then to our object's Present. DXGI
+// counts up, our slots never change, our detours never run. A vtable hook on the original
+// object cannot see a call made on a different object.
 //
-// It re-arms the process exception filter, i.e. it patches process-wide state, and the
-// remaining consistent explanation is that it wraps the game's swapchain: the engine calls
-// Present on a *proxy object* whose vtable routes to the overlay and then to our
-// swapchain's own Present - which is why DXGI counts up, our slots never change, and our
-// detours never run. A vtable hook on the original object cannot see a call made on a
-// different object.
-//
-// So this build stops hooking more slots and instead identifies the object the game
-// actually calls, at the moment it calls it. `IDXGISwapChain::GetDesc` is the cheapest
-// per-frame landmine available: hooking it on the dummy vtable catches every swapchain in
-// the process that is asked for its description, and prints its IID plus the module that
-// owns its vtable. That names the wrapper, if there is one, in one line.
-using GetDescFn = HRESULT(WINAPI*)(IDXGISwapChain*, DXGI_SWAP_CHAIN_DESC*);
-GetDescFn g_origGetDesc = nullptr;
+// Hence GetDesc: it is called on whichever object the game actually uses, so hooking it
+// names that object - address, vtable owner, Present target - in one line, without another
+// hypothesis.
+IDXGISwapChain* g_swapchain{nullptr}; // raw; only the probe and the first frame touch it
+std::atomic<unsigned> g_lastDxgiCount{0};
 std::atomic<unsigned> g_getDescCalls{0};
 
-// A helper: the module that OWNS the vtable of an object, i.e. who implemented it.
+// ---- the lane keeper --------------------------------------------------------
+//
+// One pointer read per slot per 50 ms; MinHook work happens only when a slot differs from
+// what this mod last put there. On a healthy run it does nothing but the probe.
+void** g_presentSlot = nullptr;    // &vtable[8]  - IDXGISwapChain::Present
+void** g_present1Slot = nullptr;   // &vtable[22] - IDXGISwapChain1::Present1
+void* g_hookTarget = nullptr;      // what MinHook currently patches (Present)
+void* g_hookTarget1 = nullptr;     // ... and Present1, if it was hookable
+extern std::atomic<void*> g_expectedInSlot;
+extern std::atomic<void*> g_expectedInSlot1;
+
+const char* module_of(void* address) {
+    HMODULE module = nullptr;
+    if (!address || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                        static_cast<LPCWSTR>(address), &module) ||
+        !module)
+        return "?";
+    static char name[MAX_PATH];
+    name[0] = '\0';
+    GetModuleFileNameA(module, name, sizeof name);
+    const char* slash = name;
+    for (const char* p = name; *p; ++p)
+        if (*p == '\\' || *p == '/') slash = p + 1;
+    return slash;
+}
+
+// The module that OWNS an object's vtable, i.e. who implemented it.
 const char* vtable_owner(void* object) {
     if (!object) return "?";
     void* fn = nullptr;
     __try {
         void** vtable = *reinterpret_cast<void***>(object);
-        fn = vtable[8]; // whichever module wrote Present's slot owns the implementation
+        fn = vtable[8]; // whoever wrote Present's slot owns the implementation
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return "?";
     }
     return module_of(fn);
 }
 
+void LogSwapchainInfo(IDXGISwapChain* swapchain) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    swapchain->GetDesc(&desc);
+    BVR_LOG("first Present: backbuffer %ux%u format %u, windowed=%d, hwnd=%p",
+            desc.BufferDesc.Width, desc.BufferDesc.Height,
+            desc.BufferDesc.Format, desc.Windowed, desc.OutputWindow);
+
+    // Informational only: exclusive fullscreen is the untested lane, and the field logs
+    // proved it is NOT the cause of the black headset (a windowed, near-square run behaves
+    // identically).
+    if (!desc.Windowed) {
+        g_exclusiveFullscreen.store(true, std::memory_order_relaxed);
+        BVR_LOG("!!! EXCLUSIVE FULLSCREEN lane (windowed=0): the mod's stereo path is "
+                "tested WINDOWED only. Switch to windowed (F10 resolution picker; "
+                "BioShock 1 reads the config only at startup, so restart after "
+                "changing it)");
+    }
+
+    ID3D11Device* device = nullptr;
+    if (SUCCEEDED(swapchain->GetDevice(IID_PPV_ARGS(&device)))) {
+        BVR_LOG("device feature level: 0x%X", device->GetFeatureLevel());
+
+        IDXGIDevice* dxgiDevice = nullptr;
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgiDevice)))) {
+            IDXGIAdapter* adapter = nullptr;
+            if (SUCCEEDED(dxgiDevice->GetAdapter(&adapter))) {
+                DXGI_ADAPTER_DESC adapterDesc{};
+                adapter->GetDesc(&adapterDesc);
+                BVR_LOG("adapter: %ls (%zu MB dedicated)",
+                        adapterDesc.Description,
+                        adapterDesc.DedicatedVideoMemory / (1024 * 1024));
+                adapter->Release();
+            }
+            dxgiDevice->Release();
+        }
+        device->Release();
+    }
+}
+
+// The object trap. Every swapchain in the process that is asked for its description passes
+// through here, so a wrapper object names itself even though its Present was never one of
+// ours to hook.
 HRESULT WINAPI GetDescDetour(IDXGISwapChain* swapchain, DXGI_SWAP_CHAIN_DESC* desc) {
     const unsigned n = g_getDescCalls.fetch_add(1, std::memory_order_relaxed);
     if (n < 8) {
-        // Name the object, not the caller: the vtable's owner is who implemented it.
-        void* object = swapchain;
         void* presentSlot = nullptr;
         __try {
-            presentSlot = (*reinterpret_cast<void***>(object))[8];
+            presentSlot = (*reinterpret_cast<void***>(swapchain))[8];
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             presentSlot = nullptr;
         }
         BVR_LOG("[present] swapchain object seen: %p, Present slot -> %p [%s], vtable owner "
-                "[%s]. If this is not the object this mod hooked, the game is presenting "
-                "through a wrapper and that wrapper's module is the one to look at",
-                object, presentSlot, module_of(presentSlot), vtable_owner(object));
+                "[%s]%s",
+                static_cast<void*>(swapchain), presentSlot, module_of(presentSlot),
+                vtable_owner(swapchain),
+                swapchain == g_swapchain
+                    ? " - this is the object the mod hooked"
+                    : " - NOT the object the mod hooked: the game is presenting through a "
+                      "wrapper, and that module is the one to look at");
     }
     return g_origGetDesc(swapchain, desc);
 }
 
-// One line, once every two seconds, while the lane is suspect. DXGI's own present count is
-// the independent witness; the draw census says whether the engine is still drawing.
-// No C++ objects with destructors here: SEH and unwinding do not mix (C2712).
+// One line every two seconds while anything moves. DXGI's own present count is the
+// independent witness; the draw census says whether the engine is still drawing. No C++
+// objects with destructors here: SEH and unwinding do not mix (C2712).
 void probe_present_lane() {
     IDXGISwapChain* sc = g_swapchain;
     if (!sc) return;
@@ -149,17 +214,17 @@ void on_recorded_frame(IDXGISwapChain* swapchain) {
             }
             device->Release();
         }
-        // Slot bookkeeping for the keeper: the ADDRESS of each slot, plus what it holds
-        // right now, so a later difference means somebody else changed it.
+        // Slot bookkeeping: the ADDRESS of each slot plus what it holds right now, so a
+        // later difference means somebody else changed it.
         void** vtable = *reinterpret_cast<void***>(swapchain);
         g_presentSlot = vtable + 8;   // IDXGISwapChain::Present
         g_present1Slot = vtable + 22; // IDXGISwapChain1::Present1
         g_expectedInSlot.store(*g_presentSlot, std::memory_order_relaxed);
         g_expectedInSlot1.store(*g_present1Slot, std::memory_order_relaxed);
-        BVR_LOG("[present] the object this mod hooked: %p, its vtable is owned by [%s] "
-                "(Present slot -> %p [%s])",
-                static_cast<void*>(swapchain), vtable_owner(swapchain),
-                *g_presentSlot, module_of(*g_presentSlot));
+        BVR_LOG("[present] the object this mod hooked: %p, vtable owner [%s], Present slot -> "
+                "%p [%s]",
+                static_cast<void*>(swapchain), vtable_owner(swapchain), *g_presentSlot,
+                module_of(*g_presentSlot));
         DXGI_SWAP_CHAIN_DESC firstDesc{};
         swapchain->GetDesc(&firstDesc);
         vr::guard::on_first_present(firstDesc.Windowed != FALSE, firstDesc.OutputWindow);
@@ -296,10 +361,10 @@ bool FindVTable(void** outPresent, void** outPresent1, void** outResizeBuffers,
     return ok;
 }
 
+std::atomic<unsigned> g_takeovers{0};
+std::atomic<unsigned> g_slotFixups{0};
+
 // ---- lane keeper thread ----------------------------------------------------
-//
-// One pointer read per slot per 50 ms; it only pays the MinHook work when a slot differs
-// from what this mod last put there. On a healthy run it does nothing but the probe.
 //
 // Repair order (not obvious):
 //   1. disable the hook on the function currently patched - while it is live, the
@@ -389,6 +454,9 @@ HANDLE g_keeperThread = nullptr;
 
 } // namespace
 
+std::atomic<void*> g_expectedInSlot{nullptr};
+std::atomic<void*> g_expectedInSlot1{nullptr};
+
 bool install() {
     void* present = nullptr;
     void* present1 = nullptr;
@@ -412,10 +480,8 @@ bool install() {
         BVR_LOG("[present] Present1 could NOT be hooked - only Present is watched");
     }
 
-    // GetDesc is the per-frame landmine that identifies OBJECTS rather than slots: every
-    // swapchain in the process that is asked for its description passes through here, so a
-    // wrapper object (an overlay that re-implemented the interface) names itself in the log
-    // even though its Present was never one of ours to hook.
+    // The object trap (see the note at the top): one call per frame, and it names whichever
+    // swapchain the game is actually describing.
     if (MH_CreateHook(getDesc, reinterpret_cast<void*>(&GetDescDetour),
                       reinterpret_cast<void**>(&g_origGetDesc)) != MH_OK) {
         BVR_LOG("[present] GetDesc could not be hooked - object identification off");
