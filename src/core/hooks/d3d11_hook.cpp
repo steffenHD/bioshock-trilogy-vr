@@ -20,20 +20,13 @@
 
 namespace bvr::d3d11_hook {
 
-namespace {
-
-// Declared here (above the anonymous namespace cannot see this scope, so these two live at
-// namespace scope below) - see the note further down for why the keeper and install() both
-// need them.
-} // namespace
-
-// Runtime state shared by the detours (inside the anonymous namespace) and by install()
-// (which is at namespace scope, so it must be able to see them). Keeping the two the keeper
-// writes here, at namespace scope, avoids an `extern` inside an anonymous namespace - that
-// combination names a different entity and fails at link time.
+// Runtime state that BOTH the detours (anonymous namespace, below) and install() (namespace
+// scope, below) must see. They live here rather than in the anonymous namespace because an
+// `extern` declaration inside an anonymous namespace names a different entity than a
+// definition outside it, and the pair then fails at link time. One definition each, at
+// namespace scope, is the version that cannot go wrong.
 std::atomic<void*> g_expectedInSlot{nullptr};
 std::atomic<void*> g_expectedInSlot1{nullptr};
-std::atomic<void*> g_expectedInSlot1Unused{nullptr};
 
 namespace {
 
@@ -60,7 +53,7 @@ std::atomic<bool> g_exclusiveFullscreen{false};
 //
 // ~890 presents per second, millions of draws per second, and this module's two present
 // detours recorded ONE frame between them - while the swapchain's Present slot still held
-// the detour (lane-reroutes=0) and Present1 was hooked as well. So the engine is not
+// the detour (lane-reroutes=0) AND Present1 was hooked as well. So the engine is not
 // calling Present through THIS object's vtable any more.
 //
 // Every one of these logs also prints, at the first frame:
@@ -68,11 +61,12 @@ std::atomic<bool> g_exclusiveFullscreen{false};
 // CSERHelper.dll (the 2K/CSER overlay) patches process-wide state. The reading consistent
 // with all of the above is that it WRAPS the game's swapchain: the engine calls Present on
 // a proxy object whose vtable routes to the overlay and then to our object's Present. DXGI
-// counts up, our slots never change, our detours never run. A vtable hook on the original
+// counts up, our slots never change, our detours never run - a vtable hook on the original
 // object cannot see a call made on a different object.
 //
 // Hence GetDesc: it is called on whichever object the game actually uses, so hooking it
-// names that object - address, vtable owner, Present target - in one line.
+// names that object - address, vtable owner, Present target - in one line, without another
+// hypothesis.
 IDXGISwapChain* g_swapchain{nullptr}; // raw; only the probe and the first frame touch it
 std::atomic<unsigned> g_lastDxgiCount{0};
 std::atomic<unsigned> g_getDescCalls{0};
