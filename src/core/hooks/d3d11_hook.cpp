@@ -19,6 +19,22 @@
 #include <atomic>
 
 namespace bvr::d3d11_hook {
+
+namespace {
+
+// Declared here (above the anonymous namespace cannot see this scope, so these two live at
+// namespace scope below) - see the note further down for why the keeper and install() both
+// need them.
+} // namespace
+
+// Runtime state shared by the detours (inside the anonymous namespace) and by install()
+// (which is at namespace scope, so it must be able to see them). Keeping the two the keeper
+// writes here, at namespace scope, avoids an `extern` inside an anonymous namespace - that
+// combination names a different entity and fails at link time.
+std::atomic<void*> g_expectedInSlot{nullptr};
+std::atomic<void*> g_expectedInSlot1{nullptr};
+std::atomic<void*> g_expectedInSlot1Unused{nullptr};
+
 namespace {
 
 using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
@@ -56,22 +72,18 @@ std::atomic<bool> g_exclusiveFullscreen{false};
 // object cannot see a call made on a different object.
 //
 // Hence GetDesc: it is called on whichever object the game actually uses, so hooking it
-// names that object - address, vtable owner, Present target - in one line, without another
-// hypothesis.
+// names that object - address, vtable owner, Present target - in one line.
 IDXGISwapChain* g_swapchain{nullptr}; // raw; only the probe and the first frame touch it
 std::atomic<unsigned> g_lastDxgiCount{0};
 std::atomic<unsigned> g_getDescCalls{0};
 
 // ---- the lane keeper --------------------------------------------------------
-//
-// One pointer read per slot per 50 ms; MinHook work happens only when a slot differs from
-// what this mod last put there. On a healthy run it does nothing but the probe.
 void** g_presentSlot = nullptr;    // &vtable[8]  - IDXGISwapChain::Present
 void** g_present1Slot = nullptr;   // &vtable[22] - IDXGISwapChain1::Present1
 void* g_hookTarget = nullptr;      // what MinHook currently patches (Present)
 void* g_hookTarget1 = nullptr;     // ... and Present1, if it was hookable
-extern std::atomic<void*> g_expectedInSlot;
-extern std::atomic<void*> g_expectedInSlot1;
+std::atomic<unsigned> g_takeovers{0};
+std::atomic<unsigned> g_slotFixups{0};
 
 const char* module_of(void* address) {
     HMODULE module = nullptr;
@@ -110,8 +122,7 @@ void LogSwapchainInfo(IDXGISwapChain* swapchain) {
             desc.BufferDesc.Format, desc.Windowed, desc.OutputWindow);
 
     // Informational only: exclusive fullscreen is the untested lane, and the field logs
-    // proved it is NOT the cause of the black headset (a windowed, near-square run behaves
-    // identically).
+    // proved it is NOT the cause of the black headset.
     if (!desc.Windowed) {
         g_exclusiveFullscreen.store(true, std::memory_order_relaxed);
         BVR_LOG("!!! EXCLUSIVE FULLSCREEN lane (windowed=0): the mod's stereo path is "
@@ -305,8 +316,7 @@ HRESULT WINAPI ResizeBuffersDetour(IDXGISwapChain* swapchain, UINT bufferCount,
 // kiero technique: make a throwaway device + swapchain purely to read the shared vtable,
 // then hook its slots. The frame inspector must NOT take the throwaway context's vtable
 // (context vtables are not shared across devices the way the swapchain's is: releasing the
-// dummy freed the vtable we captured -> install-time AV at bioshockvr.dll+0x30BE5). The
-// game's REAL immediate context is grabbed at the first recorded frame instead.
+// dummy freed the vtable we captured -> install-time AV at bioshockvr.dll+0x30BE5).
 bool FindVTable(void** outPresent, void** outPresent1, void** outResizeBuffers,
                 void** outGetDesc) {
     WNDCLASSEXW wc{};
@@ -360,9 +370,6 @@ bool FindVTable(void** outPresent, void** outPresent1, void** outResizeBuffers,
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
     return ok;
 }
-
-std::atomic<unsigned> g_takeovers{0};
-std::atomic<unsigned> g_slotFixups{0};
 
 // ---- lane keeper thread ----------------------------------------------------
 //
@@ -453,9 +460,6 @@ DWORD WINAPI LaneKeeperMain(void*) {
 HANDLE g_keeperThread = nullptr;
 
 } // namespace
-
-std::atomic<void*> g_expectedInSlot{nullptr};
-std::atomic<void*> g_expectedInSlot1{nullptr};
 
 bool install() {
     void* present = nullptr;
