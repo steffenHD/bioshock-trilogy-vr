@@ -16,7 +16,8 @@ address bar:
 
 `bioshockvr.log` is the current run; `bioshockvr.prev.log` is the run before it. When
 reporting an issue on GitHub, attach both. Crash dumps, when there are any, land in the
-`crash\` subfolder.
+`crash\` subfolder. If the headset went black, attach `pacetrace.log` from the same
+folder as well.
 
 The first lines to look for:
 
@@ -123,6 +124,48 @@ While you are there, two settings worth checking in the same file: a **near-squa
 resolution** (e.g. 2064x2208 - not 2560x1440 or any 16:9 value, see the resolution
 section below) and **windowed** rather than exclusive fullscreen.
 
+## In VR the headset is **black** and **F10 does nothing**
+
+**Not the same as the flat screen above.** Here the game may keep running (and stay
+playable on the monitor) while the headset shows one frozen, usually black, image and the
+F10 overlay never appears again.
+
+That is a failure of the game's **present** path: the mod copies the finished frame into
+the headset and draws its own overlay from inside that path, so when the path stops, both
+stop - and the headset keeps the last frame it got, which is the pre-load black screen.
+
+Full write-up - including the five explanations that turned out to be **wrong** and the one
+measurement that decides the next step: **`docs/PRESENT_DROUGHT.md`**.
+
+Three experiments, one launch each, cheapest first:
+
+1. **Launch flat once** and check whether frames are presented without VR at all.
+   F10 > untick **"Auto-start VR at launch"** (or set `autoVr=0` in
+   `%LOCALAPPDATA%\BioshockVR\vrpreset.ini` with the game closed), start the game, wait
+   ~20 s, then:
+   ```powershell
+   Get-Content "$env:LOCALAPPDATA\BioshockVR\pacetrace.log" -Tail 5
+   ```
+   Tens of `presents/s` -> flat is fine, and the failure is specific to the VR-armed run.
+   Still `0` -> the game does not present even without VR, and the mod is a passenger.
+2. **Turn the 2K overlay off** (its in-game setting) and close other Present-hooking tools
+   for one launch: RTSS / MSI Afterburner, GeForce Experience / ShadowPlay, Discord, OBS
+   game capture, ReShade, Special K, Xbox Game Bar. Each of them hooks `Present` the same
+   way this mod does.
+3. **Run windowed** at a near-square resolution (see the section below). Not because it is
+   known to cause this - it is not - but because exclusive fullscreen is the less tested
+   lane and costs one launch to exclude.
+
+From the `fix/bs1-present-drought-black-screen` branch on, the mod names the state itself:
+`[guard] PRESENT LANE DID NOT START` eight seconds after the first frame, with the counters
+per lane, or `PRESENT DROUGHT` after 15 s; then it unwinds the VR arm at 25 s and releases
+VR at 40 s, reporting which step restored the picture.
+
+**If you are filing an issue about this, the single most useful line is `[present] probe`**
+from that same branch. It prints DXGI's own present count (which counts below every hook)
+next to the mod's counters and the draw census every two seconds, and it separates
+"presents happen but the mod does not see them" from "the process is not presenting at all".
+
 ## SteamVR / Steam Link: supported through the bundled shim
 
 SteamVR's release channel does not ship a 32-bit OpenXR runtime, so the mod cannot talk
@@ -227,7 +270,8 @@ If that ever misbehaves on your setup, there are two switches - they are the sam
   game's data folder (table at the top) and set `autoVr=0`. Add the line if it is missing.
 
 With it off, the game starts flat and **VR PRESET 1** / **APPLY PRESET** in the F10
-overlay arms everything exactly as before.
+overlay arms everything exactly as before. This is also the switch that makes the
+attribution tests above possible.
 
 ## Still flat? Clear the mod's settings
 
@@ -240,5 +284,8 @@ working configuration.
 ## None of that worked
 
 Open an issue at https://github.com/mohamad-balouza/bioshock-vr/issues and attach
-`bioshockvr.log` **and** `bioshockvr.prev.log`, plus a note on your headset, streaming
-app (Virtual Desktop / Link / Steam Link) and the runtime selected in it.
+`bioshockvr.log`, `bioshockvr.prev.log` and (if the headset went black) `pacetrace.log`,
+plus a note on your headset, streaming app (Virtual Desktop / Link / Steam Link) and the
+runtime selected in it. For the black-headset case, `[present] probe` and the `[guard]`
+lines are what make it diagnosable at all - without them the report is one number that
+four different problems can produce.

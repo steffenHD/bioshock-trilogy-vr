@@ -12,6 +12,13 @@ public:
     bool init(const bvr::pattern_scan::ProcessImage& image) override;
     void setFov(float hfovDeg) override;
     void drawDebugUi() override;
+
+    // Adapter-owned commands from the command.txt seam. REQUIRED for `vrstereo`
+    // and friends: those live in this adapter's scenedraw module, and the core
+    // vocabulary does not know them. Before this existed, the core drained the
+    // line, logged "unknown command: vrstereo" and moved on - which is exactly
+    // what a recovery path must never do, because the caller believes it worked.
+    bool handleCommand(const char* cmd, const char* args) override;
 };
 
 // The process-lifetime instance, handed to game/adapter_registry.cpp.
